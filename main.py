@@ -352,7 +352,7 @@ async def show_guide(update, context):
         "• Günlük 200 TL, Haftalık 400 TL, Aylık 1000 TL.\n"
         "• İletişim: **`@farketmezda`** 💬\n\n"
         "> **2️⃣ Bot Nasıl Kurulur?**\n"
-        "• Lisans keyini girin, `StringSession` ile hesapları bağlayın, reklam metni/süre ayarlayın ve Başlat/Durdur menüsünden yönetin."
+        "• Lisans keyini girin, telefon numarası ve kod ile hesapları bağlayın, reklam metni/süre ayarlayın ve Başlat/Durdur menüsünden yönetin."
     )
     await q.edit_message_text(guide_text, parse_mode="Markdown", reply_markup=sub_menu_keyboard())
 
@@ -423,6 +423,80 @@ async def _safe_disconnect(client):
         pass
 
 
+def _normalize_phone_input(raw_phone: str) -> str:
+    cleaned = re.sub(r"[^\d+]", "", (raw_phone or "").strip())
+    if not cleaned:
+        return ""
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    elif not cleaned.startswith("+"):
+        if len(cleaned) == 10 and cleaned.startswith("5"):
+            cleaned = "+90" + cleaned
+        else:
+            cleaned = "+" + cleaned
+    return cleaned
+
+
+async def _cleanup_pending_login(uid: int):
+    state = pending.pop(uid, None)
+    if isinstance(state, dict):
+        await _safe_disconnect(state.get("client"))
+
+
+async def _send_login_code_to_phone(uid: int, raw_phone: str):
+    phone_clean = _normalize_phone_input(raw_phone)
+    digits_only = re.sub(r"\D", "", phone_clean)
+    if len(digits_only) < 8:
+        raise RuntimeError("Geçerli bir telefon numarası girin (örnek: +905XXXXXXXXX).")
+
+    await _cleanup_pending_login(uid)
+    login_client = TelegramClient(
+        StringSession(),
+        API_ID,
+        API_HASH,
+        connection_retries=3,
+        retry_delay=2,
+        auto_reconnect=False,
+        timeout=20,
+    )
+    try:
+        await asyncio.wait_for(login_client.connect(), timeout=20)
+        sent = await asyncio.wait_for(login_client.send_code_request(phone_clean), timeout=20)
+        pending[uid] = {
+            "client": login_client,
+            "phone": phone_clean,
+            "phone_code_hash": sent.phone_code_hash,
+        }
+        return phone_clean
+    except Exception:
+        await _safe_disconnect(login_client)
+        raise
+
+
+async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fallback_phone: str):
+    me_user = await asyncio.wait_for(login_client.get_me(), timeout=15)
+    if me_user is None:
+        raise RuntimeError("Oturum doğrulaması tamamlanamadı.")
+
+    raw_phone = getattr(me_user, "phone", None) or fallback_phone
+    phone_clean = str(raw_phone).strip()
+    if phone_clean and not phone_clean.startswith("+"):
+        phone_clean = f"+{phone_clean}"
+    display_phone = phone_clean or (
+        f"@{me_user.username}" if getattr(me_user, "username", None) else f"ID:{me_user.id}"
+    )
+
+    s_name = f"SESSION_{uid}_{me_user.id}"
+    final_string = login_client.session.save()
+    if not final_string or len(str(final_string).strip()) < 20:
+        raise RuntimeError("StringSession metni oluşturulamadı.")
+    username = me_user.username if me_user.username else ""
+
+    await asyncio.to_thread(db.save_session_db, uid, s_name, display_phone, final_string, username=username)
+    clients.pop(s_name, None)
+    return s_name, display_phone, username
+
+
 async def _verify_and_save_string_session(uid, s_string):
     clean_string = (s_string or "").strip().strip('"').strip("'").replace("\n", "").replace(" ", "").strip()
     if not clean_string or len(clean_string) < 20:
@@ -439,23 +513,7 @@ async def _verify_and_save_string_session(uid, s_string):
     )
     try:
         await asyncio.wait_for(verify_client.connect(), timeout=20)
-        me_user = await asyncio.wait_for(verify_client.get_me(), timeout=15)
-        if me_user is None:
-            raise RuntimeError("Oturum doğrulaması tamamlanamadı.")
-
-        raw_phone = getattr(me_user, "phone", None) or ""
-        phone_clean = str(raw_phone).strip()
-        if phone_clean and not phone_clean.startswith("+"):
-            phone_clean = f"+{phone_clean}"
-        display_phone = phone_clean or (f"@{me_user.username}" if getattr(me_user, "username", None) else f"ID:{me_user.id}")
-
-        s_name = f"SESSION_{uid}_{me_user.id}"
-        final_string = verify_client.session.save() or clean_string
-        username = me_user.username if me_user.username else ""
-
-        await asyncio.to_thread(db.save_session_db, uid, s_name, display_phone, final_string, username=username)
-        clients.pop(s_name, None)
-        return s_name, display_phone, username
+        return await _finalize_logged_in_client(uid, verify_client, "")
     finally:
         await _safe_disconnect(verify_client)
 
@@ -1019,6 +1077,7 @@ async def button(update, context):
     asyncio.create_task(asyncio.to_thread(db.ensure_user, uid, q.from_user.username))
 
     if action == "home":
+        await _cleanup_pending_login(uid)
         await show_home(update, context)
     elif action == "guide_menu":
         await show_guide(update, context)
@@ -1084,11 +1143,12 @@ async def button(update, context):
         if not await asyncio.to_thread(has_valid_access, uid):
             await q.edit_message_text("❌ Aktif lisansınız yok.", reply_markup=sub_menu_keyboard())
             return
-        context.user_data["flow"] = "awaiting_string_session"
+        await _cleanup_pending_login(uid)
+        context.user_data["flow"] = "awaiting_phone"
         await q.edit_message_text(
-            "➕ **StringSession ile Hesap Ekle**\n\n"
-            "Render IP engeli nedeniyle numara yerine doğrudan **StringSession** metnini yapıştırın.\n"
-            "Deploy almadan anında veritabanına kaydedilir:",
+            "➕ **Telefon Numarası ile Hesap Ekle**\n\n"
+            "Eklenecek Telegram hesabının numarasını yazın (örnek: `+905XXXXXXXXX`).\n"
+            "Kod gönderildikten sonra gelen kodu ve varsa 2FA şifrenizi yazacaksınız; oturum otomatik kaydedilir:",
             parse_mode="Markdown",
             reply_markup=sub_menu_keyboard(),
         )
@@ -1402,6 +1462,118 @@ async def text_handler(update, context):
                 pass
         context.user_data.clear()
         await update.effective_message.reply_text("✅ Duyuru iletildi.", reply_markup=admin_keyboard())
+        return
+
+    if flow == "awaiting_phone":
+        if not await asyncio.to_thread(has_valid_access, uid):
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            await update.effective_message.reply_text("❌ Aktif lisansınız yok.", reply_markup=get_keyboard(uid))
+            return
+        try:
+            phone_clean = await _send_login_code_to_phone(uid, text)
+            context.user_data["flow"] = "awaiting_code"
+            await update.effective_message.reply_text(
+                f"📩 **Giriş kodu gönderildi!** (`{phone_clean}`)\n\n"
+                "Telegram'a gelen doğrulama kodunu yazın (örnek: `12345` veya `1-2-3-4-5`):",
+                parse_mode="Markdown",
+                reply_markup=sub_menu_keyboard(),
+            )
+        except Exception as e:
+            await _cleanup_pending_login(uid)
+            await update.effective_message.reply_text(
+                f"❌ **Kod gönderilemedi:** `{_sanitize_notify_text(e)}`\n"
+                "Numarayı kontrol edip tekrar deneyin (örnek: `+905XXXXXXXXX`).",
+                parse_mode="Markdown",
+                reply_markup=sub_menu_keyboard(),
+            )
+        return
+
+    if flow == "awaiting_code":
+        state = pending.get(uid)
+        if not state or not isinstance(state, dict) or not state.get("client"):
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                "⚠️ Oturum isteği zaman aşımına uğradı. Lütfen **➕ Hesap Ekle** üzerinden yeniden numara girin.",
+                reply_markup=get_keyboard(uid),
+            )
+            return
+        code_clean = re.sub(r"[^0-9]", "", text)
+        if not code_clean:
+            await update.effective_message.reply_text(
+                "❌ Lütfen geçerli doğrulama kodunu yazın:",
+                reply_markup=sub_menu_keyboard(),
+            )
+            return
+        login_client = state["client"]
+        phone_clean = state["phone"]
+        phone_code_hash = state["phone_code_hash"]
+        try:
+            await asyncio.wait_for(
+                login_client.sign_in(phone=phone_clean, code=code_clean, phone_code_hash=phone_code_hash),
+                timeout=20,
+            )
+            _, display_phone, username = await _finalize_logged_in_client(uid, login_client, phone_clean)
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            etiket = f"@{username} | {display_phone}" if username else display_phone
+            await update.effective_message.reply_text(
+                f"✅ **Hesap veritabanına kaydedildi!**\n📱 Hesap: `{etiket}`\n"
+                "♻️ *Deploy gerekmez; Başlat menüsünden hemen çalıştırabilirsin.*",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
+        except SessionPasswordNeededError:
+            context.user_data["flow"] = "awaiting_2fa"
+            await update.effective_message.reply_text(
+                "🔐 Bu hesapta **İki Adımlı Doğrulama (2FA)** açık.\n"
+                "Lütfen 2FA şifrenizi yazın:",
+                parse_mode="Markdown",
+                reply_markup=sub_menu_keyboard(),
+            )
+        except Exception as e:
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"❌ **Giriş doğrulanamadı:** `{_sanitize_notify_text(e)}`\n"
+                "Lütfen **➕ Hesap Ekle** üzerinden işlemi yeniden başlatın.",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
+        return
+
+    if flow == "awaiting_2fa":
+        state = pending.get(uid)
+        if not state or not isinstance(state, dict) or not state.get("client"):
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                "⚠️ Oturum isteği zaman aşımına uğradı. Lütfen **➕ Hesap Ekle** üzerinden yeniden numara girin.",
+                reply_markup=get_keyboard(uid),
+            )
+            return
+        login_client = state["client"]
+        phone_clean = state["phone"]
+        try:
+            await asyncio.wait_for(login_client.sign_in(password=text), timeout=20)
+            _, display_phone, username = await _finalize_logged_in_client(uid, login_client, phone_clean)
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            etiket = f"@{username} | {display_phone}" if username else display_phone
+            await update.effective_message.reply_text(
+                f"✅ **Hesap veritabanına kaydedildi!**\n📱 Hesap: `{etiket}`\n"
+                "♻️ *Deploy gerekmez; Başlat menüsünden hemen çalıştırabilirsin.*",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
+        except Exception as e:
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"❌ **2FA doğrulaması başarısız:** `{_sanitize_notify_text(e)}`\n"
+                "Lütfen **➕ Hesap Ekle** üzerinden işlemi yeniden başlatın.",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
         return
 
     if flow == "awaiting_string_session":
