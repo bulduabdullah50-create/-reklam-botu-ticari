@@ -11,6 +11,7 @@ from threading import Thread
 from flask import Flask
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.tl.types import MessageEntityBold
 from telethon.errors import (
     SessionPasswordNeededError,
     FloodWaitError,
@@ -77,6 +78,12 @@ restricted_groups_by_account: dict[str, dict[str, dict[str, str]]] = {}
 _active_single_accounts: set[str] = set()
 _explicitly_stopped_users: set[int] = set()
 
+# KEY bazlı hesap limiti, kullanıcı limiti ve key çıkış/devir kayıtları
+_key_account_limits: dict[str, int] = {}
+_user_account_limits: dict[int, int] = {}
+_user_active_keys: dict[int, str] = {}
+_released_keys_remaining_sec: dict[str, dict] = {}
+
 
 def is_admin(uid):
     return int(uid) == ADMIN_ID
@@ -86,12 +93,51 @@ def has_valid_access(uid):
     return is_admin(uid) or db.license_valid(uid, ADMIN_ID)
 
 
-def clean_bold_stars(raw_text: str) -> str:
+def parse_bold_markdown_and_entities(raw_text: str):
+    """
+    Metindeki **kalın** ifadeleri temiz metne çevirirken tam karakter/UTF-16
+    offset ve length hesaplayarak MessageEntityBold listesi üretir.
+    """
     if not raw_text:
-        return ""
-    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", raw_text, flags=re.DOTALL)
-    cleaned = re.sub(r"(?<!\*)\*(?!\*)(.*?)(?<!\*)\*(?!\*)", r"\1", cleaned, flags=re.DOTALL)
-    return cleaned
+        return "", []
+
+    clean_chars = []
+    bold_spans = []
+    i = 0
+    n = len(raw_text)
+
+    while i < n:
+        if raw_text[i:i + 2] == "**":
+            close_idx = raw_text.find("**", i + 2)
+            if close_idx != -1 and close_idx > i + 2:
+                inner = raw_text[i + 2:close_idx]
+                start_clean_idx = len(clean_chars)
+                clean_chars.extend(list(inner))
+                end_clean_idx = len(clean_chars)
+                bold_spans.append((start_clean_idx, end_clean_idx))
+                i = close_idx + 2
+                continue
+        clean_chars.append(raw_text[i])
+        i += 1
+
+    clean_text = "".join(clean_chars)
+
+    def _utf16_len(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    entities = []
+    for start_idx, end_idx in bold_spans:
+        offset_16 = _utf16_len(clean_text[:start_idx])
+        length_16 = _utf16_len(clean_text[start_idx:end_idx])
+        if length_16 > 0:
+            entities.append(MessageEntityBold(offset=offset_16, length=length_16))
+
+    return clean_text, entities
+
+
+def clean_bold_stars(raw_text: str) -> str:
+    clean_text, _ = parse_bold_markdown_and_entities(raw_text)
+    return clean_text
 
 
 def _sanitize_notify_text(raw: str) -> str:
@@ -196,6 +242,383 @@ def _get_running_single_accounts_for_user(uid: int) -> list[str]:
     return list(found)
 
 
+def _safe_create_license(code: str, days: int, note: str, account_limit: int):
+    lim = max(1, int(account_limit))
+    _key_account_limits[code] = lim
+    for kwargs in (
+        {"note": note, "account_limit": lim},
+        {"note": note, "max_accounts": lim},
+        {"note": note},
+    ):
+        try:
+            db.create_license(code, days, **kwargs)
+            return
+        except TypeError:
+            continue
+    db.create_license(code, days)
+
+
+def _get_key_account_limit(key_row: dict) -> int:
+    code = str((key_row or {}).get("code") or "")
+    for field in ("account_limit", "max_accounts", "session_limit", "limit"):
+        val = (key_row or {}).get(field)
+        if val is not None and str(val).strip() != "":
+            try:
+                return max(1, int(val))
+            except Exception:
+                pass
+    if code in _key_account_limits:
+        return max(1, int(_key_account_limits[code]))
+    return 1
+
+
+def _get_user_account_limit(uid: int) -> int:
+    uid_int = int(uid)
+    if is_admin(uid_int):
+        return 999999
+
+    for fn_name in ("get_user_account_limit", "get_account_limit", "get_max_accounts"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                val = fn(uid_int)
+                if val is not None and int(val) > 0:
+                    _user_account_limits[uid_int] = int(val)
+                    return int(val)
+            except Exception:
+                pass
+
+    try:
+        u_info = db.get_user(uid_int) or {}
+        for field in ("account_limit", "max_accounts", "session_limit"):
+            if u_info.get(field) is not None and int(u_info[field]) > 0:
+                _user_account_limits[uid_int] = int(u_info[field])
+                return int(u_info[field])
+    except Exception:
+        pass
+
+    try:
+        rows = db.list_licenses() or []
+        for r in rows:
+            used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
+            if r.get("is_used") and used_by is not None and str(used_by) == str(uid_int):
+                lim = _get_key_account_limit(r)
+                _user_account_limits[uid_int] = lim
+                return lim
+    except Exception:
+        pass
+
+    return max(1, int(_user_account_limits.get(uid_int, 1)))
+
+
+def _set_user_limit_value(uid: int, lim: int):
+    final_lim = max(1, int(lim))
+    _user_account_limits[int(uid)] = final_lim
+    for fn_name in ("set_user_account_limit", "set_account_limit"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                fn(int(uid), final_lim)
+                break
+            except Exception:
+                pass
+
+
+def _can_user_add_more_accounts(uid: int) -> tuple[bool, int, int]:
+    uid_int = int(uid)
+    sessions = db.get_user_sessions_db(uid_int) or []
+    current_count = len(sessions)
+    limit = _get_user_account_limit(uid_int)
+    if is_admin(uid_int):
+        return True, current_count, limit
+    return current_count < limit, current_count, limit
+
+
+def _parse_expiry_dt(expiry_val) -> datetime.datetime | None:
+    if not expiry_val:
+        return None
+    if isinstance(expiry_val, datetime.datetime):
+        return expiry_val
+    s = str(expiry_val).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def _format_expiry_text(uid: int) -> str:
+    if is_admin(uid):
+        return "👑 Sınırsız Yönetici Yetkisi"
+    try:
+        expiry = db.get_user_expiry(uid)
+        exp_dt = _parse_expiry_dt(expiry)
+        if not exp_dt:
+            return "Süre Bulunmuyor ❌"
+        remaining = exp_dt - datetime.datetime.now()
+        if remaining.total_seconds() > 0:
+            days = remaining.days
+            hours = remaining.seconds // 3600
+            return f"🟢 Aktif ({days} Gün, {hours} Saat Kaldı)"
+        return "🔴 Süresi Dolmuş"
+    except Exception:
+        return "🟢 Aktif"
+
+
+def _extend_user_license_days(target_uid: int, extra_days: int) -> str:
+    uid_int = int(target_uid)
+    days_int = int(extra_days)
+    db.ensure_user(uid_int, None)
+
+    applied = False
+    for fn_name in ("add_license_time_db", "extend_license_db", "add_license_days"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                fn(uid_int, days_int)
+                applied = True
+                break
+            except Exception:
+                pass
+
+    if not applied:
+        for fn_name in ("set_user_expiry", "update_user_expiry"):
+            fn = getattr(db, fn_name, None)
+            if callable(fn):
+                try:
+                    cur_exp = _parse_expiry_dt(db.get_user_expiry(uid_int))
+                    base_dt = cur_exp if (cur_exp and cur_exp > datetime.datetime.now()) else datetime.datetime.now()
+                    new_dt = base_dt + datetime.timedelta(days=days_int)
+                    fn(uid_int, new_dt.strftime("%Y-%m-%d %H:%M:%S"))
+                    break
+                except Exception:
+                    pass
+
+    return _format_expiry_text(uid_int)
+
+
+def _apply_seconds_to_user_license(target_uid: int, seconds_to_add: float):
+    uid_int = int(target_uid)
+    sec_float = max(60.0, float(seconds_to_add))
+    db.ensure_user(uid_int, None)
+
+    cur_exp = _parse_expiry_dt(db.get_user_expiry(uid_int))
+    base_dt = cur_exp if (cur_exp and cur_exp > datetime.datetime.now()) else datetime.datetime.now()
+    new_dt = base_dt + datetime.timedelta(seconds=sec_float)
+
+    for fn_name in ("set_user_expiry", "update_user_expiry"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                fn(uid_int, new_dt.strftime("%Y-%m-%d %H:%M:%S"))
+                return new_dt
+            except Exception:
+                pass
+
+    days_ceil = max(1, int((sec_float + 86399) // 86400))
+    for fn_name in ("add_license_time_db", "extend_license_db", "add_license_days"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                fn(uid_int, days_ceil)
+                return new_dt
+            except Exception:
+                pass
+    return new_dt
+
+
+def _clear_user_license_on_release(uid: int):
+    uid_int = int(uid)
+    for fn_name in ("set_user_expiry", "update_user_expiry"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                past_dt = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+                fn(uid_int, past_dt)
+                return
+            except Exception:
+                pass
+    try:
+        db.set_user(uid_int, is_running=0)
+    except Exception:
+        pass
+
+
+def _release_key_for_user(uid: int) -> tuple[bool, str]:
+    uid_int = int(uid)
+    exp_dt = _parse_expiry_dt(db.get_user_expiry(uid_int))
+    remaining_sec = 0.0
+    if exp_dt:
+        diff = (exp_dt - datetime.datetime.now()).total_seconds()
+        if diff > 0:
+            remaining_sec = diff
+
+    if remaining_sec <= 0:
+        return False, "Çıkış yapılabilecek aktif veya kalan süreli bir lisansınız bulunmuyor."
+
+    user_lim = _get_user_account_limit(uid_int)
+    matched_code = _user_active_keys.pop(uid_int, None)
+    note_txt = "KEY"
+    duration_days = max(1, int((remaining_sec + 86399) // 86400))
+
+    try:
+        rows = db.list_licenses() or []
+        for r in rows:
+            c = str(r.get("code") or "").strip()
+            used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
+            if (matched_code and c.upper() == matched_code.upper()) or (
+                r.get("is_used") and used_by is not None and str(used_by) == str(uid_int)
+            ):
+                matched_code = c
+                note_txt = r.get("note") or note_txt
+                user_lim = _get_key_account_limit(r)
+                for fn_name in ("release_license", "unassign_license", "reset_license"):
+                    fn = getattr(db, fn_name, None)
+                    if callable(fn):
+                        try:
+                            fn(c)
+                        except Exception:
+                            pass
+                break
+    except Exception:
+        pass
+
+    if not matched_code:
+        matched_code = "DEVIR-" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
+        try:
+            _safe_create_license(matched_code, duration_days, note_txt, user_lim)
+        except Exception:
+            pass
+
+    _released_keys_remaining_sec[matched_code.upper()] = {
+        "code": matched_code,
+        "remaining_sec": remaining_sec,
+        "account_limit": user_lim,
+        "note": note_txt,
+    }
+    _key_account_limits[matched_code] = user_lim
+    _user_account_limits.pop(uid_int, None)
+
+    try:
+        sessions = db.get_user_sessions_db(uid_int) or []
+        for s_row in sessions:
+            s_name = str(s_row[0])
+            restricted_groups_by_account.pop(s_name, None)
+            _set_single_account_state(s_name, False)
+            try:
+                db.delete_session_db(s_name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    _clear_user_license_on_release(uid_int)
+    rem_days = int(remaining_sec // 86400)
+    rem_hours = int((remaining_sec % 86400) // 3600)
+    return True, (
+        f"🔓 **KEY Çıkışı Tamamlandı!**\n\n"
+        f"• KEY Kodu: `{matched_code}`\n"
+        f"• Aktarılan Kalan Süre: **{rem_days} Gün, {rem_hours} Saat**\n"
+        f"• Hesap Limiti: **{user_lim} Hesap**\n\n"
+        f"Yeni hesabına geçip **🔑 KEY Aktif Et** menüsünden bu KEY'i girerek kalan süreni kullanmaya devam edebilirsin."
+    )
+
+
+def _sync_user_limit_and_transferred_time_on_redeem(uid: int, code_text: str):
+    uid_int = int(uid)
+    clean_code = (code_text or "").strip().upper()
+    transferred = _released_keys_remaining_sec.pop(clean_code, None)
+
+    lim = None
+    if transferred and transferred.get("account_limit"):
+        lim = transferred["account_limit"]
+    if lim is None:
+        lim = _key_account_limits.get(clean_code) or _key_account_limits.get((code_text or "").strip())
+    if lim is None:
+        try:
+            for r in db.list_licenses() or []:
+                if str(r.get("code", "")).strip().upper() == clean_code:
+                    lim = _get_key_account_limit(r)
+                    break
+        except Exception:
+            pass
+
+    final_lim = max(1, int(lim if lim is not None else 1))
+    _set_user_limit_value(uid_int, final_lim)
+    _user_active_keys[uid_int] = clean_code
+
+    if transferred and float(transferred.get("remaining_sec") or 0) > 0:
+        _apply_seconds_to_user_license(uid_int, float(transferred["remaining_sec"]))
+
+
+async def _build_licensed_users_report() -> str:
+    lines = ["📊 **KEY VERİLEN KULLANICILARIN KALAN SÜRELERİ**\n"]
+    users = []
+    for fn_name in ("get_all_users", "list_users"):
+        fn = getattr(db, fn_name, None)
+        if callable(fn):
+            try:
+                raw_u = fn() or []
+                for item in raw_u:
+                    if isinstance(item, (tuple, list)) and item:
+                        users.append({"user_id": item[0]})
+                    elif isinstance(item, dict) and (item.get("user_id") or item.get("id")):
+                        users.append({"user_id": item.get("user_id") or item.get("id"), "username": item.get("username")})
+                    elif isinstance(item, (int, str)) and str(item).isdigit():
+                        users.append({"user_id": int(item)})
+                break
+            except Exception:
+                pass
+
+    license_rows = []
+    try:
+        license_rows = db.list_licenses() or []
+    except Exception:
+        license_rows = []
+
+    seen_uids = set()
+    entries = []
+
+    for r in license_rows:
+        used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
+        if used_by is not None and str(used_by).isdigit():
+            u_int = int(used_by)
+            seen_uids.add(u_int)
+            entries.append((u_int, r.get("note") or "İsimsiz", str(r.get("code") or "-"), _get_key_account_limit(r)))
+
+    for u in users:
+        u_int = int(u["user_id"])
+        if u_int in seen_uids or is_admin(u_int):
+            continue
+        exp_dt = _parse_expiry_dt(db.get_user_expiry(u_int))
+        if exp_dt:
+            seen_uids.add(u_int)
+            k_code = _user_active_keys.get(u_int, "-")
+            entries.append((u_int, "Kullanıcı", k_code, _get_user_account_limit(u_int)))
+
+    if not entries:
+        return "📊 **KEY VERİLEN KULLANICILARIN KALAN SÜRELERİ**\n\nŞu an kayıtlı veya aktif/süreli kullanıcı bulunmuyor."
+
+    for u_int, note_txt, k_code, lim_cnt in entries[:30]:
+        exp_txt = _format_expiry_text(u_int)
+        try:
+            sess_cnt = len(db.get_user_sessions_db(u_int) or [])
+        except Exception:
+            sess_cnt = 0
+        lines.append(
+            f"• ID: `{u_int}` | Not: **{note_txt}**\n"
+            f"  Süre: {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}` | KEY: `{k_code}`"
+        )
+
+    return "\n".join(lines)
+
+
 async def _notify_issue(context, chat_id, message: str):
     if not context or not chat_id:
         return
@@ -239,6 +662,7 @@ def get_keyboard(uid):
             InlineKeyboardButton("🚫 Genel Grup Engel", callback_data="blacklist"),
             InlineKeyboardButton("🔑 KEY Aktif Et", callback_data="redeem"),
         ],
+        [InlineKeyboardButton("🔓 KEY Çıkışı / Devret", callback_data="release_key_menu")],
         [InlineKeyboardButton("💬 Canlı Destek", url="https://t.me/farketmezda")],
     ]
     if is_admin(uid):
@@ -254,30 +678,15 @@ def admin_keyboard():
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("➕ İsimli KEY Üret", callback_data="key_create"),
+            InlineKeyboardButton("⏳ Süre Güncelle", callback_data="extend_user_time"),
+        ],
+        [
+            InlineKeyboardButton("📊 Kalan Süreler", callback_data="admin_remaining_times"),
             InlineKeyboardButton("📋 KEY Listesi & Sahipleri", callback_data="key_list"),
         ],
         [InlineKeyboardButton("📢 Duyuru Geç", callback_data="admin_broadcast")],
         [InlineKeyboardButton("⬅ Ana Menü", callback_data="home")],
     ])
-
-
-def _format_expiry_text(uid: int) -> str:
-    if is_admin(uid):
-        return "👑 Sınırsız Yönetici Yetkisi"
-    try:
-        expiry = db.get_user_expiry(uid)
-        if not expiry:
-            return "Süre Bulunmuyor ❌"
-        fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in str(expiry) else "%Y-%m-%d %H:%M:%S"
-        exp_dt = datetime.datetime.strptime(str(expiry), fmt)
-        remaining = exp_dt - datetime.datetime.now()
-        if remaining.total_seconds() > 0:
-            days = remaining.days
-            hours = remaining.seconds // 3600
-            return f"🟢 Aktif ({days} Gün, {hours} Saat Kaldı)"
-        return "🔴 Süresi Dolmuş"
-    except Exception:
-        return "🟢 Aktif"
 
 
 async def show_home(update, context):
@@ -348,11 +757,20 @@ async def show_guide(update, context):
     q = update.callback_query
     guide_text = (
         "📖 **FARKETMEZDA PLATINUM | KURULUM VE ÖDEME REHBERİ**\n\n"
-        "> **1️⃣ Nasıl Satın Alınır ve Ödeme Nasıl Yapılır?**\n"
-        "• Günlük 200 TL, Haftalık 400 TL, Aylık 1000 TL.\n"
-        "• İletişim: **`@farketmezda`** 💬\n\n"
-        "> **2️⃣ Bot Nasıl Kurulur?**\n"
-        "• Lisans keyini girin, telefon numarası ve kod ile hesapları bağlayın, reklam metni/süre ayarlayın ve Başlat/Durdur menüsünden yönetin."
+        "> **1️⃣ Paket Fiyatları ve Ek Hesap Ücreti**\n"
+        "• **Günlük Paket:** `100 TL`\n"
+        "• **Haftalık Paket:** `300 TL`\n"
+        "• **Aylık Paket:** `800 TL`\n"
+        "• **Ek Hesap Ücreti:** Her fazladan hesap için **`+150 TL`** ek ücret uygulanır.\n\n"
+        "> **2️⃣ Ödeme Nasıl Yapılır?**\n"
+        "• **Abonelik & Fiyatlar** menüsünden paketinizi seçin ve ekrandaki **İBAN** ile **Açıklama** kodunu birebir yazarak havale/FAST işlemini tamamlayın.\n"
+        "• Ödeme sonrası **Dekont Gönder** butonuna basarak dekont fotoğrafını bota yükleyin; onaylandığında süreniz tanımlanır veya canlı destek **`@farketmezda`** üzerinden KEY teslim alabilirsiniz.\n\n"
+        "> **3️⃣ Bot Kurulumu ve Kullanımı Nasıl Yapılır?**\n"
+        "• **Adım 1 (Lisans Aktifleştirme):** Ana menüden **🔑 KEY Aktif Et** butonuna basın ve size verilen KEY kodunu girin.\n"
+        "• **Adım 2 (Hesap Bağlama):** **➕ Hesap Ekle** butonuna basıp `+90...` formatında telefon numaranızı girin, Telegram'a gelen kodu (varsa 2FA şifrenizi) onaylayın. Hesabınız key limitiniz dahilinde otomatik kaydedilir.\n"
+        "• **Adım 3 (Reklam Metni & Süre Ayarı):** **📩 Hesaba Özel Metin & Süreler** menüsünden hesaba özel metin (kalın metin ve premium emoji destekli) veya Kayıtlı Mesaj (`Saved Messages`) ayarlayın; grup arası ve tur dinlenme sürelerini belirleyin.\n"
+        "• **Adım 4 (Başlatma, Takip & KEY Devri):** **▶️ Başlat / ⏹ Durdur** menüsünden reklamı başlatın; **🚧 Yazılamayan / Muteli Gruplar** ve **📊 Başarısız Raporlar** ekranlarından takip edin. Hesabınız spam yerse **🔓 KEY Çıkışı / Devret** ile çıkış yapıp başka hesapta aynı KEY ile kalan sürenize devam edebilirsiniz.\n"
+        "• **Destek Hattı:** **`@farketmezda`** 💬"
     )
     await q.edit_message_text(guide_text, parse_mode="Markdown", reply_markup=sub_menu_keyboard())
 
@@ -474,9 +892,21 @@ async def _send_login_code_to_phone(uid: int, raw_phone: str):
 
 
 async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fallback_phone: str):
+    can_add, cur_cnt, limit_cnt = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+    if not can_add:
+        raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_cnt}/{limit_cnt}). Yeni hesap için ek hesap hakkı tanımlanmalıdır.")
+
     me_user = await asyncio.wait_for(login_client.get_me(), timeout=15)
     if me_user is None:
         raise RuntimeError("Oturum doğrulaması tamamlanamadı.")
+
+    s_name = f"SESSION_{uid}_{me_user.id}"
+    existing_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid) or []
+    existing_names = {str(row[0]) for row in existing_sessions}
+    if s_name not in existing_names:
+        can_add_now, cur_now, lim_now = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+        if not can_add_now:
+            raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_now}/{lim_now}).")
 
     raw_phone = getattr(me_user, "phone", None) or fallback_phone
     phone_clean = str(raw_phone).strip()
@@ -486,7 +916,6 @@ async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fal
         f"@{me_user.username}" if getattr(me_user, "username", None) else f"ID:{me_user.id}"
     )
 
-    s_name = f"SESSION_{uid}_{me_user.id}"
     final_string = login_client.session.save()
     if not final_string or len(str(final_string).strip()) < 20:
         raise RuntimeError("StringSession metni oluşturulamadı.")
@@ -498,6 +927,10 @@ async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fal
 
 
 async def _verify_and_save_string_session(uid, s_string):
+    can_add, cur_cnt, limit_cnt = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+    if not can_add:
+        raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_cnt}/{limit_cnt}). Yeni hesap için ek hesap hakkı tanımlanmalıdır.")
+
     clean_string = (s_string or "").strip().strip('"').strip("'").replace("\n", "").replace(" ", "").strip()
     if not clean_string or len(clean_string) < 20:
         raise RuntimeError("Geçersiz veya eksik StringSession metni.")
@@ -576,8 +1009,13 @@ async def _ensure_client_connected(client, s_string, phone):
 
 async def _send_single_message(client, s_string, phone, group_id, ad_text, ad_entities):
     client = await _ensure_client_connected(client, s_string, phone)
-    payload_text = ad_text if ad_entities else clean_bold_stars(ad_text)
-    kwargs = {"formatting_entities": ad_entities, "parse_mode": None} if ad_entities else {"parse_mode": None}
+    if ad_entities:
+        payload_text = ad_text
+        kwargs = {"formatting_entities": ad_entities, "parse_mode": None}
+    else:
+        payload_text, parsed_entities = parse_bold_markdown_and_entities(ad_text)
+        kwargs = {"formatting_entities": parsed_entities, "parse_mode": None} if parsed_entities else {"parse_mode": None}
+
     try:
         await asyncio.wait_for(client.send_message(group_id, payload_text, **kwargs), timeout=12)
         return client
@@ -758,14 +1196,18 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     ad_entities = None
 
                     if custom_text:
-                        ad_text = clean_bold_stars(custom_text)
+                        ad_text, ad_entities = parse_bold_markdown_and_entities(custom_text)
                     else:
                         try:
                             messages = await asyncio.wait_for(client.get_messages("me", limit=1), timeout=15)
                             if messages and messages[0]:
                                 msg = messages[0]
-                                ad_text = getattr(msg, "text", "") or getattr(msg, "message", "")
-                                ad_entities = getattr(msg, "entities", None)
+                                ad_text = getattr(msg, "text", "") or getattr(msg, "message", "") or ""
+                                raw_ents = getattr(msg, "entities", None)
+                                if raw_ents:
+                                    ad_entities = list(raw_ents)
+                                if not ad_entities and ad_text:
+                                    ad_text, ad_entities = parse_bold_markdown_and_entities(ad_text)
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
@@ -1098,31 +1540,33 @@ async def button(update, context):
         text = (
             "💎 **ABONELİK VE FİYAT LİSTESİ**\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "📅 **Günlük Paket:** 200 TL\n"
-            "📆 **Haftalık Paket:** 400 TL\n"
-            "🗓 **Aylık Paket:** 1000 TL\n\n"
+            "📅 **Günlük Paket:** 100 TL\n"
+            "📆 **Haftalık Paket:** 300 TL\n"
+            "🗓 **Aylık Paket:** 800 TL\n"
+            "➕ **Ek Hesap Ücreti:** Her fazladan hesap için **+150 TL** ek ücret\n\n"
             "Satın almak istediğiniz paketi seçin:"
         )
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("💳 Günlük (200 TL) Satın Al", callback_data="buy_daily")],
-            [InlineKeyboardButton("💳 Haftalık (400 TL) Satın Al", callback_data="buy_weekly")],
-            [InlineKeyboardButton("💳 Aylık (1000 TL) Satın Al", callback_data="buy_monthly")],
+            [InlineKeyboardButton("💳 Günlük (100 TL) Satın Al", callback_data="buy_daily")],
+            [InlineKeyboardButton("💳 Haftalık (300 TL) Satın Al", callback_data="buy_weekly")],
+            [InlineKeyboardButton("💳 Aylık (800 TL) Satın Al", callback_data="buy_monthly")],
             [InlineKeyboardButton("🔑 KEY'im Var (Kod Gir)", callback_data="redeem")],
             [InlineKeyboardButton("⬅ Ana Menü", callback_data="home")],
         ])
         await q.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
     elif action in ["buy_daily", "buy_weekly", "buy_monthly"]:
         p_name, p_price, days = (
-            ("Günlük Paket", "200 TL", 1)
+            ("Günlük Paket", "100 TL", 1)
             if action == "buy_daily"
-            else (("Haftalık Paket", "400 TL", 7) if action == "buy_weekly" else ("Aylık Paket", "1000 TL", 30))
+            else (("Haftalık Paket", "300 TL", 7) if action == "buy_weekly" else ("Aylık Paket", "800 TL", 30))
         )
         context.user_data["pending_buy_days"] = days
         context.user_data["pending_buy_name"] = p_name
 
         pay_text = (
             f"💳 **ÖDEME BİLDİRİMİ VE DETAYLARI**\n"
-            f"📦 Paket: **{p_name}** | Tutar: **{p_price}**\n\n"
+            f"📦 Paket: **{p_name}** | Tutar: **{p_price}**\n"
+            f"➕ *Her fazladan hesap için **+150 TL** ek ücret uygulanır.*\n\n"
             f"🏦 **İBAN:** `TR100006200091000006969709`\n"
             f"• **Alıcı:** Garanti Ödeme ve Elektronik Para Hizmetleri A.Ş.\n"
             f"• **Açıklama:** `TAMİ7696919784875077`"
@@ -1139,14 +1583,42 @@ async def button(update, context):
             parse_mode="Markdown",
             reply_markup=sub_menu_keyboard(),
         )
+    elif action == "release_key_menu":
+        exp_txt = await asyncio.to_thread(_format_expiry_text, uid)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔓 Mevcut Hesaptan KEY Çıkışı Yap", callback_data="confirm_release_key")],
+            [InlineKeyboardButton("⬅ Ana Menü", callback_data="home")],
+        ])
+        await q.edit_message_text(
+            f"🔓 **KEY ÇIKIŞI VE BAŞKA HESABA DEVİR**\n\n"
+            f"Hesabınız spam yerse veya kapanırsa bu menüden çıkış yaparak kalan sürenizi "
+            f"aynı KEY ile başka bir hesapta kullanmaya devam edebilirsiniz.\n\n"
+            f"🛡 Mevcut Durum: {exp_txt}",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+    elif action == "confirm_release_key":
+        await stop_sender(uid, q.message.chat_id, context, target_s_name=None)
+        ok, msg = await asyncio.to_thread(_release_key_for_user, uid)
+        await q.edit_message_text(msg, parse_mode="Markdown", reply_markup=get_keyboard(uid))
     elif action == "add":
         if not await asyncio.to_thread(has_valid_access, uid):
             await q.edit_message_text("❌ Aktif lisansınız yok.", reply_markup=sub_menu_keyboard())
             return
+        can_add, cur_cnt, limit_cnt = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+        if not can_add:
+            await q.edit_message_text(
+                f"🚫 **Hesap Ekleme Limiti Doldu!**\n\n"
+                f"Mevcut hesabınız: `{cur_cnt}/{limit_cnt}`\n"
+                f"Ek hesap hakkı için `+150 TL` ek hesap ücreti ile iletişime geçin.",
+                parse_mode="Markdown",
+                reply_markup=sub_menu_keyboard(),
+            )
+            return
         await _cleanup_pending_login(uid)
         context.user_data["flow"] = "awaiting_phone"
         await q.edit_message_text(
-            "➕ **Telefon Numarası ile Hesap Ekle**\n\n"
+            f"➕ **Telefon Numarası ile Hesap Ekle** (`{cur_cnt}/{limit_cnt}`)\n\n"
             "Eklenecek Telegram hesabının numarasını yazın (örnek: `+905XXXXXXXXX`).\n"
             "Kod gönderildikten sonra gelen kodu ve varsa 2FA şifrenizi yazacaksınız; oturum otomatik kaydedilir:",
             parse_mode="Markdown",
@@ -1216,8 +1688,9 @@ async def button(update, context):
         s_name = action.replace("set_acc_text_", "")
         context.user_data["flow"] = f"acc_text_input_{s_name}"
         await q.edit_message_text(
-            "✍️ Bu hesabın göndereceği **özel reklam metnini** yazın.\n\n"
-            "💡 _Kayıtlı Mesajlar kullanmak için `sil` yazın._",
+            "✍️ Bu hesabın göndereceği **özel reklam metnini** yazın.\n"
+            "Kalın metin (`**metin**`) biçimlendirmeniz bozulmadan gönderilir.\n\n"
+            "💡 _Kayıtlı Mesajlar (premium emoji/özel biçimli mesajlar dahil) kullanmak için `sil` yazın._",
             parse_mode="Markdown",
             reply_markup=sub_menu_keyboard(),
         )
@@ -1301,10 +1774,26 @@ async def button(update, context):
     elif action == "key_create" and is_admin(uid):
         context.user_data["flow"] = "key_note_and_days"
         await q.edit_message_text(
-            "➕ **İsimli KEY Üretimi**\n\nFormat: `İsim,GünSayısı`",
+            "➕ **İsimli KEY Üretimi**\n\n"
+            "Format: `İsim,GünSayısı,HesapLimiti`\n"
+            "Örnek: `Ahmet,30,1` veya `Mehmet,7,2`\n"
+            "_(Hesap limiti yazılmazsa varsayılan `1` hesap sınırı tanımlanır.)_",
             parse_mode="Markdown",
             reply_markup=admin_keyboard(),
         )
+    elif action == "extend_user_time" and is_admin(uid):
+        context.user_data["flow"] = "admin_extend_user_days"
+        await q.edit_message_text(
+            "⏳ **Lisans / KEY Süresi Güncelleme (İptal Etmeden)**\n\n"
+            "Mevcut lisansı iptal etmeden doğrudan süre eklemek için format:\n"
+            "`KullanıcıID,EklenecekGün`\n"
+            "Örnek: `123456789,15`",
+            parse_mode="Markdown",
+            reply_markup=admin_keyboard(),
+        )
+    elif action == "admin_remaining_times" and is_admin(uid):
+        report_txt = await asyncio.to_thread(_build_licensed_users_report)
+        await q.edit_message_text(report_txt[:3900], parse_mode="Markdown", reply_markup=admin_keyboard())
     elif action == "key_list" and is_admin(uid):
         await admin_panel_refresh(q)
     elif action.startswith("rev_key_") and is_admin(uid):
@@ -1341,9 +1830,13 @@ async def admin_panel_refresh(q):
     for r in rows or []:
         code = r["code"]
         note = r.get("note", "İsimsiz")
+        lim = _get_key_account_limit(r)
         status_icon = "🟢 Aktif" if not r["is_used"] else "🔴 Kullanıldı"
         kb_list.append([
-            InlineKeyboardButton(f"{note} | {code} ({r['duration_days']}g) - {status_icon}", callback_data="ignore"),
+            InlineKeyboardButton(
+                f"{note} | {code} ({r['duration_days']}g, {lim}h) - {status_icon}",
+                callback_data="ignore",
+            ),
             InlineKeyboardButton("🗑 İptal Et", callback_data=f"rev_key_{code}"),
         ])
     kb_list.append([InlineKeyboardButton("⬅ Ana Menü", callback_data="home")])
@@ -1352,7 +1845,8 @@ async def admin_panel_refresh(q):
 
 async def text_handler(update, context):
     uid = update.effective_user.id
-    text = update.effective_message.text.strip() if update.effective_message.text else ""
+    raw_input = update.effective_message.text if update.effective_message.text else ""
+    text = raw_input.strip()
     flow = context.user_data.get("flow")
 
     if update.effective_message.photo and flow == "awaiting_receipt":
@@ -1389,8 +1883,12 @@ async def text_handler(update, context):
                 reply_markup=get_keyboard(uid),
             )
         else:
-            await asyncio.to_thread(db.set_account_custom_text, s_name, clean_bold_stars(text))
-            await update.effective_message.reply_text("✅ Özel reklam metni kaydedildi!", reply_markup=get_keyboard(uid))
+            await asyncio.to_thread(db.set_account_custom_text, s_name, raw_input)
+            await update.effective_message.reply_text(
+                "✅ Özel reklam metni kaydedildi! (`**kalın**` biçimleri korunur)",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
         context.user_data.clear()
         return
 
@@ -1435,22 +1933,68 @@ async def text_handler(update, context):
 
     if flow == "key_note_and_days" and is_admin(uid):
         try:
-            parts = text.split(",")
+            parts = [p.strip() for p in text.split(",")]
             if len(parts) < 2:
-                await update.effective_message.reply_text("❌ Hatalı format! `İsim,GünSayısı` şeklinde yazın.", parse_mode="Markdown")
+                await update.effective_message.reply_text(
+                    "❌ Hatalı format! `İsim,GünSayısı,HesapLimiti` şeklinde yazın (örnek: `Ahmet,30,1`).",
+                    parse_mode="Markdown",
+                )
                 return
-            note = parts[0].strip()
-            days = int(parts[1].strip())
+            note = parts[0]
+            days = int(parts[1])
+            account_limit = int(parts[2]) if len(parts) >= 3 and parts[2] else 1
+            if days <= 0 or account_limit <= 0:
+                await update.effective_message.reply_text("❌ Gün sayısı ve hesap limiti 1 veya daha büyük olmalıdır.")
+                return
             code = "FKD-" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
-            await asyncio.to_thread(db.create_license, code, days, note=note)
+            await asyncio.to_thread(_safe_create_license, code, days, note, account_limit)
             context.user_data.clear()
             await update.effective_message.reply_text(
-                f"✅ **KEY Üretildi:** `{code}` ({note} - {days} Gün)",
+                f"✅ **KEY Üretildi:** `{code}`\n"
+                f"• Sahip/Not: **{note}**\n"
+                f"• Süre: **{days} Gün**\n"
+                f"• Hesap Limiti: **{account_limit} Hesap**",
                 parse_mode="Markdown",
                 reply_markup=admin_keyboard(),
             )
         except ValueError:
-            await update.effective_message.reply_text("❌ Gün sayısı sayı olmalıdır.")
+            await update.effective_message.reply_text("❌ Gün sayısı ve hesap limiti sayı olmalıdır.")
+        return
+
+    if flow == "admin_extend_user_days" and is_admin(uid):
+        try:
+            parts = [p.strip() for p in text.split(",")]
+            if len(parts) != 2:
+                await update.effective_message.reply_text(
+                    "❌ Hatalı format! `KullanıcıID,EklenecekGün` şeklinde yazın (örnek: `123456789,15`).",
+                    parse_mode="Markdown",
+                )
+                return
+            target_uid = int(parts[0])
+            extra_days = int(parts[1])
+            if extra_days <= 0:
+                await update.effective_message.reply_text("❌ Eklenecek gün sayısı 1 veya daha büyük olmalıdır.")
+                return
+            new_expiry_txt = await asyncio.to_thread(_extend_user_license_days, target_uid, extra_days)
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"✅ **Süre Güncellendi (KEY İptal Edilmedi)!**\n"
+                f"• Kullanıcı ID: `{target_uid}`\n"
+                f"• Eklenen Süre: `+{extra_days} Gün`\n"
+                f"• Yeni Durum: {new_expiry_txt}",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=target_uid,
+                    text=f"🎉 Lisans sürenize **+{extra_days} gün** eklendi!\n🛡 Yeni Durum: {new_expiry_txt}",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+        except ValueError:
+            await update.effective_message.reply_text("❌ Kullanıcı ID ve gün sayısı tam sayı olmalıdır.")
         return
 
     if flow == "admin_broadcast_msg" and is_admin(uid):
@@ -1469,6 +2013,16 @@ async def text_handler(update, context):
             await _cleanup_pending_login(uid)
             context.user_data.clear()
             await update.effective_message.reply_text("❌ Aktif lisansınız yok.", reply_markup=get_keyboard(uid))
+            return
+        can_add, cur_cnt, limit_cnt = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+        if not can_add:
+            await _cleanup_pending_login(uid)
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"🚫 **Hesap ekleme limitiniz dolu (`{cur_cnt}/{limit_cnt}`).** Ek hesap için `+150 TL` ek ücret uygulanır.",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
             return
         try:
             phone_clean = await _send_login_code_to_phone(uid, text)
@@ -1581,6 +2135,15 @@ async def text_handler(update, context):
             context.user_data.clear()
             await update.effective_message.reply_text("❌ Aktif lisansınız yok.", reply_markup=get_keyboard(uid))
             return
+        can_add, cur_cnt, limit_cnt = await asyncio.to_thread(_can_user_add_more_accounts, uid)
+        if not can_add:
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"🚫 **Hesap ekleme limitiniz dolu (`{cur_cnt}/{limit_cnt}`).** Ek hesap için `+150 TL` ek ücret uygulanır.",
+                parse_mode="Markdown",
+                reply_markup=get_keyboard(uid),
+            )
+            return
         try:
             _, display_phone, username = await _verify_and_save_string_session(uid, text)
             context.user_data.clear()
@@ -1616,6 +2179,7 @@ async def text_handler(update, context):
 
     elif flow == "redeem":
         _, msg = await asyncio.to_thread(db.use_license, uid, text)
+        await asyncio.to_thread(_sync_user_limit_and_transferred_time_on_redeem, uid, text)
         context.user_data.clear()
         await update.effective_message.reply_text(msg, reply_markup=get_keyboard(uid))
 
