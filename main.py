@@ -1,10 +1,3 @@
-Tamamdır dostum, gönderdiğin kodun içindeki `_background_auto_keepalive_watcher`, `resume_active_users_background` ve `post_init` otomatik yeniden başlatma bloklarını temizleyip; **anında ve kalıcı durdurma**, **manuel başlatma (deploy sonrası kendi kendine başlamama)**, **her başlatmada eski görevi/bağlantıyı sıfırlayıp temiz başlatma** ve **ayarlanan grup/tur sürelerinin birebir uygulanması** düzenlemelerini doğrudan bu koda işledim.
-
-Ayrıca `stop_sender` ve `start_sender` içinde veritabanı yazma işlemlerini bekleyerek veya senkronize ederek deploy/restart veya durdurma anında yarım kalan durumların oluşmasını engelledim.
-
-İşte doğrudan kullanabileceğin güncel `main.py`:
-
-```python
 import os
 import re
 import time
@@ -2460,5 +2453,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-```
