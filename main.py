@@ -1,3 +1,10 @@
+Tamamdır dostum, gönderdiğin kodun içindeki `_background_auto_keepalive_watcher`, `resume_active_users_background` ve `post_init` otomatik yeniden başlatma bloklarını temizleyip; **anında ve kalıcı durdurma**, **manuel başlatma (deploy sonrası kendi kendine başlamama)**, **her başlatmada eski görevi/bağlantıyı sıfırlayıp temiz başlatma** ve **ayarlanan grup/tur sürelerinin birebir uygulanması** düzenlemelerini doğrudan bu koda işledim.
+
+Ayrıca `stop_sender` ve `start_sender` içinde veritabanı yazma işlemlerini bekleyerek veya senkronize ederek deploy/restart veya durdurma anında yarım kalan durumların oluşmasını engelledim.
+
+İşte doğrudan kullanabileceğin güncel `main.py`:
+
+```python
 import os
 import re
 import time
@@ -1102,7 +1109,7 @@ async def start_sender(uid, chat_id, context, target_s_name=None, force_restart=
     _explicitly_stopped_users.discard(uid_int)
     _purge_user_stale_runs_nowait(uid_int, target_s_name=target_s_name)
 
-    asyncio.create_task(_db(db.set_user, uid_int, is_running=1, timeout=2.0))
+    await _db(db.set_user, uid_int, is_running=1, timeout=2.0)
     if not target_s_name:
         task_key = f"{uid_int}_auto_all_accounts"
     else:
@@ -1518,6 +1525,8 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     success_count, fail_count, skipped_count = 0, 0, 0
                     failed_group_list = []
 
+                    group_interval = await _get_effective_delay(uid_int, s_name)
+
                     for idx, group in enumerate(groups):
                         if uid_int in _explicitly_stopped_users:
                             raise asyncio.CancelledError()
@@ -1569,9 +1578,8 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                                     "Siradaki grupla reklama devam ediliyor.",
                                 )
 
-                        group_interval = await _get_effective_delay(uid_int, s_name)
-                        effective_wait = group_interval if did_send else 0
                         if idx < len(groups) - 1:
+                            effective_wait = group_interval if did_send else 0
                             await _sleep_exact_seconds(effective_wait, uid_int, task_key, target_s_name)
 
                     failed_reports_cache[s_name] = failed_group_list
@@ -1627,7 +1635,7 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
     uid_int = int(uid)
     if not target_s_name:
         _explicitly_stopped_users.add(uid_int)
-        asyncio.create_task(_db(db.set_user, uid_int, is_running=0, timeout=2.0))
+        await _db(db.set_user, uid_int, is_running=0, timeout=2.0)
         try:
             user_sessions = db.get_user_sessions_db(uid_int) or []
             for row in user_sessions:
@@ -1641,7 +1649,7 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
         remaining_running = _get_running_single_accounts_for_user(uid_int)
         if not remaining_running and f"{uid_int}_auto_all_accounts" not in tasks:
             _explicitly_stopped_users.add(uid_int)
-            asyncio.create_task(_db(db.set_user, uid_int, is_running=0, timeout=2.0))
+            await _db(db.set_user, uid_int, is_running=0, timeout=2.0)
 
     for key in keys_to_stop:
         _cancel_task_nowait(key)
@@ -1657,49 +1665,6 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
         )
     except Exception:
         pass
-
-
-async def _background_auto_keepalive_watcher(application):
-    await asyncio.sleep(5)
-    while True:
-        try:
-            raw_users = []
-            for fn_name in ("get_all_users", "list_users"):
-                fn = getattr(db, fn_name, None)
-                if callable(fn):
-                    res = await _db(fn, timeout=2.0, default=[]) or []
-                    for item in res:
-                        if isinstance(item, (tuple, list)) and item:
-                            raw_users.append(int(item[0]))
-                        elif isinstance(item, dict) and (item.get("user_id") or item.get("id")):
-                            raw_users.append(int(item.get("user_id") or item.get("id")))
-                        elif isinstance(item, (int, str)) and str(item).isdigit():
-                            raw_users.append(int(item))
-                    break
-
-            for u_int in set(raw_users):
-                if u_int in _explicitly_stopped_users:
-                    continue
-                u_info = await _db(db.get_user, u_int, timeout=2.0, default={}) or {}
-                if u_info.get("is_running", 0) == 1 and await _db(has_valid_access, u_int, timeout=2.0, default=False):
-                    has_live_task = any(
-                        k.startswith(f"{u_int}_") and t and not t.done()
-                        for k, t in list(tasks.items())
-                    )
-                    if not has_live_task:
-                        target_chat = _user_last_chat_id.get(u_int, u_int)
-                        await start_sender(u_int, target_chat, application, target_s_name=None, force_restart=True)
-        except Exception:
-            pass
-        await asyncio.sleep(25)
-
-
-async def resume_active_users_background(application):
-    asyncio.create_task(_background_auto_keepalive_watcher(application))
-
-
-async def post_init(application):
-    asyncio.create_task(resume_active_users_background(application))
 
 
 async def _restart_running_account_task_if_active(uid: int, s_name: str, chat_id: int, context):
@@ -2479,7 +2444,6 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
-        .post_init(post_init)
         .connect_timeout(10)
         .read_timeout(15)
         .write_timeout(15)
@@ -2496,3 +2460,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+```
