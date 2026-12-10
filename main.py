@@ -1313,12 +1313,12 @@ async def _send_single_message(client, s_string, phone, group_id, ad_text, ad_en
 
 
 async def _sleep_exact_seconds(seconds, uid, task_key, target_s_name):
-    total = max(0, int(seconds or 0))
-    if total <= 0:
-        await asyncio.sleep(0.05)
+    total = max(0.0, float(seconds or 0.0))
+    if total <= 0.0:
+        await asyncio.sleep(0)
         return
     start_mono = time.monotonic()
-    target_mono = start_mono + float(total)
+    target_mono = start_mono + total
 
     while True:
         if int(uid) in _explicitly_stopped_users:
@@ -1329,7 +1329,7 @@ async def _sleep_exact_seconds(seconds, uid, task_key, target_s_name):
         remaining = target_mono - time.monotonic()
         if remaining <= 0.0:
             break
-        await asyncio.sleep(min(0.5, remaining))
+        await asyncio.sleep(min(0.25, remaining))
 
 
 async def _get_effective_delay(uid: int, s_name: str) -> int:
@@ -1570,7 +1570,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                                 )
 
                         group_interval = await _get_effective_delay(uid_int, s_name)
-                        effective_wait = max(group_interval, 1) if did_send else 0.1
+                        effective_wait = group_interval if did_send else 0
                         if idx < len(groups) - 1:
                             await _sleep_exact_seconds(effective_wait, uid_int, task_key, target_s_name)
 
