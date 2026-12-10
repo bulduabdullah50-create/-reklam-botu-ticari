@@ -54,7 +54,7 @@ def _keep_alive_worker():
     target_url = f"{render_url}/health" if render_url else f"http://127.0.0.1:{port}/health"
     while True:
         try:
-            time.sleep(240)
+            time.sleep(180)
             req = urllib.request.Request(target_url, method="GET")
             with urllib.request.urlopen(req, timeout=5):
                 pass
@@ -77,9 +77,11 @@ clients, pending, tasks, blacklisted_groups, failed_reports_cache = {}, {}, {}, 
 restricted_groups_by_account: dict[str, dict[str, dict[str, str]]] = {}
 _active_single_accounts: set[str] = set()
 _explicitly_stopped_users: set[int] = set()
+_user_last_chat_id: dict[int, int] = {}
 
 # KEY bazlı hesap limiti, kullanıcı limiti ve key çıkış/devir kayıtları
 _key_account_limits: dict[str, int] = {}
+_key_metadata_cache: dict[str, dict] = {}
 _user_account_limits: dict[int, int] = {}
 _user_active_keys: dict[int, str] = {}
 _released_keys_remaining_sec: dict[str, dict] = {}
@@ -146,7 +148,7 @@ def _sanitize_notify_text(raw: str) -> str:
 
 
 def _is_connection_drop_error(err: Exception) -> bool:
-    if isinstance(err, (ConnectionError, TimeoutError, OSError, asyncio.TimeoutError)):
+    if isinstance(err, (ConnectionError, TimeoutError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError)):
         return True
     msg = str(err or "").lower()
     return any(
@@ -161,6 +163,9 @@ def _is_connection_drop_error(err: Exception) -> bool:
             "timed out",
             "timeout",
             "cannot send requests while disconnected",
+            "incompletereaderror",
+            "automatic reconnection failed",
+            "expected bytes",
         )
     )
 
@@ -244,22 +249,74 @@ def _get_running_single_accounts_for_user(uid: int) -> list[str]:
 
 def _safe_create_license(code: str, days: int, note: str, account_limit: int):
     lim = max(1, int(account_limit))
+    days_int = max(1, int(days))
     _key_account_limits[code] = lim
+    _key_account_limits[code.upper()] = lim
+    _key_metadata_cache[code.upper()] = {
+        "code": code,
+        "note": note or "İsimsiz",
+        "duration_days": days_int,
+        "account_limit": lim,
+        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "is_used": False,
+        "used_by": None,
+    }
     for kwargs in (
         {"note": note, "account_limit": lim},
         {"note": note, "max_accounts": lim},
         {"note": note},
     ):
         try:
-            db.create_license(code, days, **kwargs)
+            db.create_license(code, days_int, **kwargs)
             return
         except TypeError:
             continue
-    db.create_license(code, days)
+    db.create_license(code, days_int)
+
+
+def _get_all_licenses_merged() -> list[dict]:
+    merged: dict[str, dict] = {}
+    for key_u, meta in _key_metadata_cache.items():
+        merged[key_u.upper()] = dict(meta)
+
+    try:
+        rows = db.list_licenses() or []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            c = str(r.get("code") or "").strip()
+            if not c:
+                continue
+            key_u = c.upper()
+            base = merged.get(key_u, {})
+            lim = _get_key_account_limit(r)
+            dur = r.get("duration_days")
+            try:
+                dur_int = int(dur) if dur is not None else int(base.get("duration_days", 0))
+            except Exception:
+                dur_int = int(base.get("duration_days", 0))
+
+            merged[key_u] = {
+                "code": c,
+                "note": r.get("note") or base.get("note") or "İsimsiz",
+                "duration_days": dur_int,
+                "account_limit": lim,
+                "is_used": bool(r.get("is_used", base.get("is_used", False))),
+                "used_by": r.get("used_by") or r.get("user_id") or r.get("owner_id") or base.get("used_by"),
+                "created_at": r.get("created_at") or base.get("created_at", ""),
+            }
+    except Exception:
+        pass
+
+    return list(merged.values())
 
 
 def _get_key_account_limit(key_row: dict) -> int:
     code = str((key_row or {}).get("code") or "")
+    if code in _key_account_limits:
+        return max(1, int(_key_account_limits[code]))
+    if code.upper() in _key_account_limits:
+        return max(1, int(_key_account_limits[code.upper()]))
     for field in ("account_limit", "max_accounts", "session_limit", "limit"):
         val = (key_row or {}).get(field)
         if val is not None and str(val).strip() != "":
@@ -267,8 +324,6 @@ def _get_key_account_limit(key_row: dict) -> int:
                 return max(1, int(val))
             except Exception:
                 pass
-    if code in _key_account_limits:
-        return max(1, int(_key_account_limits[code]))
     return 1
 
 
@@ -276,6 +331,9 @@ def _get_user_account_limit(uid: int) -> int:
     uid_int = int(uid)
     if is_admin(uid_int):
         return 999999
+
+    if uid_int in _user_account_limits:
+        return max(1, int(_user_account_limits[uid_int]))
 
     for fn_name in ("get_user_account_limit", "get_account_limit", "get_max_accounts"):
         fn = getattr(db, fn_name, None)
@@ -298,9 +356,9 @@ def _get_user_account_limit(uid: int) -> int:
         pass
 
     try:
-        rows = db.list_licenses() or []
+        rows = _get_all_licenses_merged()
         for r in rows:
-            used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
+            used_by = r.get("used_by")
             if r.get("is_used") and used_by is not None and str(used_by) == str(uid_int):
                 lim = _get_key_account_limit(r)
                 _user_account_limits[uid_int] = lim
@@ -308,7 +366,7 @@ def _get_user_account_limit(uid: int) -> int:
     except Exception:
         pass
 
-    return max(1, int(_user_account_limits.get(uid_int, 1)))
+    return 1
 
 
 def _set_user_limit_value(uid: int, lim: int):
@@ -322,6 +380,89 @@ def _set_user_limit_value(uid: int, lim: int):
                 break
             except Exception:
                 pass
+
+
+def _update_key_and_user_account_limit(raw_input: str) -> tuple[str, int]:
+    """
+    KEY veya KullanıcıID üzerinden hesap limitini artırır (+1, 1), düşürür (-1)
+    veya doğrudan eşitler (=3). En az 1 hesap sınırı uygulanır.
+    """
+    txt = (raw_input or "").strip()
+    if not txt:
+        raise ValueError("Lütfen KEY kodu ve limit bilgisini yazın.")
+
+    parts = [p.strip() for p in txt.split(",")]
+    first_tok = parts[0]
+    limit_arg = parts[1] if len(parts) >= 2 and parts[1] else "+1"
+
+    def _compute_new_limit(cur_val: int, arg_str: str) -> int:
+        s = (arg_str or "").strip()
+        if s.startswith("="):
+            val = int(s[1:].strip())
+            if val <= 0:
+                raise ValueError("Hesap limiti 1 veya daha büyük olmalıdır.")
+            return max(1, val)
+        if s.startswith("+") or s.startswith("-"):
+            delta = int(s)
+            return max(1, int(cur_val) + delta)
+        delta = int(s)
+        if delta == 0:
+            raise ValueError("Değişim değeri 0 olamaz.")
+        return max(1, int(cur_val) + delta)
+
+    if first_tok.isdigit():
+        target_uid = int(first_tok)
+        cur_lim = _get_user_account_limit(target_uid)
+        new_lim = _compute_new_limit(cur_lim, limit_arg)
+        _set_user_limit_value(target_uid, new_lim)
+        active_k = _user_active_keys.get(target_uid)
+        if active_k:
+            _key_account_limits[active_k] = new_lim
+            _key_account_limits[active_k.upper()] = new_lim
+            if active_k.upper() in _key_metadata_cache:
+                _key_metadata_cache[active_k.upper()]["account_limit"] = new_lim
+        return f"Kullanıcı `{target_uid}`" + (f" (KEY `{active_k}`)" if active_k else ""), new_lim
+
+    key_code = first_tok.upper()
+
+    if key_code in _released_keys_remaining_sec:
+        tr = _released_keys_remaining_sec[key_code]
+        cur_lim = max(1, int(tr.get("account_limit") or 1))
+        new_lim = _compute_new_limit(cur_lim, limit_arg)
+        tr["account_limit"] = new_lim
+        _key_account_limits[key_code] = new_lim
+        if key_code in _key_metadata_cache:
+            _key_metadata_cache[key_code]["account_limit"] = new_lim
+        return f"Devir KEY `{key_code}`", new_lim
+
+    if key_code in _user_active_keys and _user_active_keys[key_code]:
+        u_id = int(_user_active_keys[key_code])
+        cur_lim = max(1, int(_key_account_limits.get(key_code) or _get_user_account_limit(u_id)))
+        new_lim = _compute_new_limit(cur_lim, limit_arg)
+        _key_account_limits[key_code] = new_lim
+        _set_user_limit_value(u_id, new_lim)
+        if key_code in _key_metadata_cache:
+            _key_metadata_cache[key_code]["account_limit"] = new_lim
+        return f"KEY `{key_code}` (Kullanıcı `{u_id}`)", new_lim
+
+    all_rows = _get_all_licenses_merged()
+    for r in all_rows:
+        if str(r.get("code") or "").strip().upper() == key_code:
+            cur_lim = _get_key_account_limit(r)
+            new_lim = _compute_new_limit(cur_lim, limit_arg)
+            _key_account_limits[key_code] = new_lim
+            r["account_limit"] = new_lim
+            if key_code in _key_metadata_cache:
+                _key_metadata_cache[key_code]["account_limit"] = new_lim
+            used_by = r.get("used_by")
+            if used_by is not None and str(used_by).isdigit():
+                u_id = int(used_by)
+                _user_active_keys[u_id] = key_code
+                _set_user_limit_value(u_id, new_lim)
+                return f"KEY `{key_code}` (Kullanıcı `{u_id}`)", new_lim
+            return f"KEY `{key_code}`", new_lim
+
+    raise ValueError(f"`{key_code}` koduna ait bir KEY bulunamadı.")
 
 
 def _can_user_add_more_accounts(uid: int) -> tuple[bool, int, int]:
@@ -403,6 +544,110 @@ def _extend_user_license_days(target_uid: int, extra_days: int) -> str:
     return _format_expiry_text(uid_int)
 
 
+def _update_user_license_days(target_uid: int, days_arg: str) -> str:
+    uid_int = int(target_uid)
+    db.ensure_user(uid_int, None)
+    raw = (days_arg or "").strip()
+    is_exact = raw.startswith("=")
+    num_val = int(raw[1:].strip() if is_exact else raw)
+    if num_val <= 0:
+        raise ValueError("Gün sayısı 1 veya daha büyük olmalıdır.")
+
+    if is_exact:
+        new_dt = datetime.datetime.now() + datetime.timedelta(days=num_val)
+        for fn_name in ("set_user_expiry", "update_user_expiry"):
+            fn = getattr(db, fn_name, None)
+            if callable(fn):
+                try:
+                    fn(uid_int, new_dt.strftime("%Y-%m-%d %H:%M:%S"))
+                    return _format_expiry_text(uid_int)
+                except Exception:
+                    pass
+        _clear_user_license_on_release(uid_int)
+        return _extend_user_license_days(uid_int, num_val)
+
+    return _extend_user_license_days(uid_int, num_val)
+
+
+def _resolve_target_from_key_or_input(raw_text: str) -> tuple[str, int | None, str, str]:
+    """
+    Yönetici süre güncellemesinde yalnızca KEY kodunu (örn: FKD-ABC123),
+    KEY,Gün / KEY,=Gün veya KullanıcıID,Gün / KullanıcıID,=Gün girişlerini çözümler.
+    Döndürür: (etiket, target_uid_veya_None, days_arg, key_kodu_veya_bos)
+    """
+    txt = (raw_text or "").strip()
+    if not txt:
+        raise ValueError("Lütfen KEY kodunu veya süreyi yazın.")
+
+    parts = [p.strip() for p in txt.split(",")]
+    first_tok = parts[0]
+
+    if len(parts) == 1:
+        if re.fullmatch(r"[+=]?\d+", first_tok):
+            candidates = []
+            for k_code, u_id in _user_active_keys.items():
+                if u_id and not is_admin(u_id):
+                    candidates.append((int(u_id), k_code))
+            if len(candidates) == 1:
+                u_id, k_code = candidates[0]
+                return f"KEY `{k_code}` (Kullanıcı `{u_id}`)", u_id, first_tok, k_code
+            raise ValueError(
+                "Birden fazla kullanıcı/KEY bulunduğu için KEY kodunu da yazın. Örnek: `FKD-XXXXXXXXXX` veya `FKD-XXXXXXXXXX,15`"
+            )
+        key_code = first_tok.upper()
+        days_arg = "15"
+    else:
+        if first_tok.isdigit():
+            target_uid = int(first_tok)
+            days_arg = parts[1]
+            k_code = _user_active_keys.get(target_uid, "")
+            return f"Kullanıcı `{target_uid}`", target_uid, days_arg, k_code
+        key_code = first_tok.upper()
+        days_arg = parts[1] if len(parts) >= 2 and parts[1] else "15"
+
+    if key_code in _released_keys_remaining_sec:
+        tr = _released_keys_remaining_sec[key_code]
+        raw_d = days_arg.strip()
+        is_exact = raw_d.startswith("=")
+        num_d = int(raw_d[1:].strip() if is_exact else raw_d)
+        if num_d <= 0:
+            raise ValueError("Gün sayısı 1 veya daha büyük olmalıdır.")
+        add_sec = float(num_d) * 86400.0
+        if is_exact:
+            tr["remaining_sec"] = add_sec
+        else:
+            tr["remaining_sec"] = max(0.0, float(tr.get("remaining_sec") or 0.0)) + add_sec
+        rem_d = int(tr["remaining_sec"] // 86400)
+        rem_h = int((tr["remaining_sec"] % 86400) // 3600)
+        return f"Devir KEY `{key_code}`", None, f"Kalan: {rem_d} Gün, {rem_h} Saat", key_code
+
+    if key_code in _user_active_keys and _user_active_keys[key_code]:
+        u_id = int(_user_active_keys[key_code])
+        return f"KEY `{key_code}` (Kullanıcı `{u_id}`)", u_id, days_arg, key_code
+
+    all_rows = _get_all_licenses_merged()
+    for r in all_rows:
+        if str(r.get("code") or "").strip().upper() == key_code:
+            used_by = r.get("used_by")
+            if used_by is not None and str(used_by).isdigit():
+                u_id = int(used_by)
+                _user_active_keys[u_id] = key_code
+                return f"KEY `{key_code}` (Kullanıcı `{u_id}`)", u_id, days_arg, key_code
+            raw_d = days_arg.strip()
+            is_exact = raw_d.startswith("=")
+            num_d = int(raw_d[1:].strip() if is_exact else raw_d)
+            if num_d <= 0:
+                raise ValueError("Gün sayısı 1 veya daha büyük olmalıdır.")
+            cur_dur = int(r.get("duration_days") or 0)
+            new_dur = num_d if is_exact else (cur_dur + num_d)
+            r["duration_days"] = new_dur
+            if key_code in _key_metadata_cache:
+                _key_metadata_cache[key_code]["duration_days"] = new_dur
+            return f"KEY `{key_code}` (Henüz Kullanılmadı)", None, f"Yeni Süre: {new_dur} Gün", key_code
+
+    raise ValueError(f"`{key_code}` koduna bağlı aktif bir KEY veya kullanıcı bulunamadı.")
+
+
 def _apply_seconds_to_user_license(target_uid: int, seconds_to_add: float):
     uid_int = int(target_uid)
     sec_float = max(60.0, float(seconds_to_add))
@@ -468,10 +713,10 @@ def _release_key_for_user(uid: int) -> tuple[bool, str]:
     duration_days = max(1, int((remaining_sec + 86399) // 86400))
 
     try:
-        rows = db.list_licenses() or []
+        rows = _get_all_licenses_merged()
         for r in rows:
             c = str(r.get("code") or "").strip()
-            used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
+            used_by = r.get("used_by")
             if (matched_code and c.upper() == matched_code.upper()) or (
                 r.get("is_used") and used_by is not None and str(used_by) == str(uid_int)
             ):
@@ -503,6 +748,7 @@ def _release_key_for_user(uid: int) -> tuple[bool, str]:
         "note": note_txt,
     }
     _key_account_limits[matched_code] = user_lim
+    _key_account_limits[matched_code.upper()] = user_lim
     _user_account_limits.pop(uid_int, None)
 
     try:
@@ -542,7 +788,7 @@ def _sync_user_limit_and_transferred_time_on_redeem(uid: int, code_text: str):
         lim = _key_account_limits.get(clean_code) or _key_account_limits.get((code_text or "").strip())
     if lim is None:
         try:
-            for r in db.list_licenses() or []:
+            for r in _get_all_licenses_merged():
                 if str(r.get("code", "")).strip().upper() == clean_code:
                     lim = _get_key_account_limit(r)
                     break
@@ -552,13 +798,56 @@ def _sync_user_limit_and_transferred_time_on_redeem(uid: int, code_text: str):
     final_lim = max(1, int(lim if lim is not None else 1))
     _set_user_limit_value(uid_int, final_lim)
     _user_active_keys[uid_int] = clean_code
+    _user_active_keys[clean_code] = uid_int
+
+    if clean_code in _key_metadata_cache:
+        _key_metadata_cache[clean_code]["is_used"] = True
+        _key_metadata_cache[clean_code]["used_by"] = uid_int
 
     if transferred and float(transferred.get("remaining_sec") or 0) > 0:
         _apply_seconds_to_user_license(uid_int, float(transferred["remaining_sec"]))
 
 
 async def _build_licensed_users_report() -> str:
-    lines = ["📊 **KEY VERİLEN KULLANICILARIN KALAN SÜRELERİ**\n"]
+    lines = ["📊 **TÜM KEY'LER, İSİMLER VE KALAN SÜRELER**\n"]
+    all_keys = _get_all_licenses_merged()
+
+    if all_keys:
+        lines.append("🔑 **Oluşturulan / Verilen Tüm KEY'ler:**")
+        for r in all_keys[:25]:
+            k_code = str(r.get("code") or "-")
+            note_txt = str(r.get("note") or "İsimsiz")
+            dur_days = r.get("duration_days", 0)
+            lim_cnt = _get_key_account_limit(r)
+            used_by = r.get("used_by")
+            is_used = bool(r.get("is_used"))
+
+            if used_by is not None and str(used_by).isdigit():
+                u_int = int(used_by)
+                exp_txt = _format_expiry_text(u_int)
+                try:
+                    sess_cnt = len(db.get_user_sessions_db(u_int) or [])
+                except Exception:
+                    sess_cnt = 0
+                durum_satiri = f"Kullanıcı `{u_int}` | {exp_txt} | Eklenen Hesap: `{sess_cnt}/{lim_cnt}`"
+            elif k_code.upper() in _released_keys_remaining_sec:
+                tr = _released_keys_remaining_sec[k_code.upper()]
+                rem_d = int(float(tr.get("remaining_sec", 0)) // 86400)
+                rem_h = int((float(tr.get("remaining_sec", 0)) % 86400) // 3600)
+                durum_satiri = f"Devre Hazır ({rem_d} Gün, {rem_h} Saat Kaldı) | Hesap Limiti: `{lim_cnt}`"
+            elif is_used:
+                durum_satiri = f"Kullanıldı ({dur_days} Günlük) | Hesap Limiti: `{lim_cnt}`"
+            else:
+                durum_satiri = f"Henüz Kullanılmadı ({dur_days} Günlük) | Hesap Limiti: `{lim_cnt}`"
+
+            lines.append(
+                f"• İsim/Not: **{note_txt}** | Süre: **{dur_days} Gün** | Hesap Limiti: **{lim_cnt} Hesap**\n"
+                f"  KEY: `{k_code}` | Durum: {durum_satiri}"
+            )
+    else:
+        lines.append("Henüz kayıtlı KEY bulunmuyor.")
+
+    lines.append("\n👤 **Aktif / Süreli Kullanıcılar:**")
     users = []
     for fn_name in ("get_all_users", "list_users"):
         fn = getattr(db, fn_name, None)
@@ -569,52 +858,35 @@ async def _build_licensed_users_report() -> str:
                     if isinstance(item, (tuple, list)) and item:
                         users.append({"user_id": item[0]})
                     elif isinstance(item, dict) and (item.get("user_id") or item.get("id")):
-                        users.append({"user_id": item.get("user_id") or item.get("id"), "username": item.get("username")})
+                        users.append({"user_id": item.get("user_id") or item.get("id")})
                     elif isinstance(item, (int, str)) and str(item).isdigit():
                         users.append({"user_id": int(item)})
                 break
             except Exception:
                 pass
 
-    license_rows = []
-    try:
-        license_rows = db.list_licenses() or []
-    except Exception:
-        license_rows = []
-
-    seen_uids = set()
-    entries = []
-
-    for r in license_rows:
-        used_by = r.get("used_by") or r.get("user_id") or r.get("owner_id")
-        if used_by is not None and str(used_by).isdigit():
-            u_int = int(used_by)
-            seen_uids.add(u_int)
-            entries.append((u_int, r.get("note") or "İsimsiz", str(r.get("code") or "-"), _get_key_account_limit(r)))
-
+    user_lines = []
     for u in users:
         u_int = int(u["user_id"])
-        if u_int in seen_uids or is_admin(u_int):
+        if is_admin(u_int):
             continue
         exp_dt = _parse_expiry_dt(db.get_user_expiry(u_int))
         if exp_dt:
-            seen_uids.add(u_int)
+            exp_txt = _format_expiry_text(u_int)
             k_code = _user_active_keys.get(u_int, "-")
-            entries.append((u_int, "Kullanıcı", k_code, _get_user_account_limit(u_int)))
+            lim_cnt = _get_user_account_limit(u_int)
+            try:
+                sess_cnt = len(db.get_user_sessions_db(u_int) or [])
+            except Exception:
+                sess_cnt = 0
+            user_lines.append(
+                f"• ID: `{u_int}` | {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}` | KEY: `{k_code}`"
+            )
 
-    if not entries:
-        return "📊 **KEY VERİLEN KULLANICILARIN KALAN SÜRELERİ**\n\nŞu an kayıtlı veya aktif/süreli kullanıcı bulunmuyor."
-
-    for u_int, note_txt, k_code, lim_cnt in entries[:30]:
-        exp_txt = _format_expiry_text(u_int)
-        try:
-            sess_cnt = len(db.get_user_sessions_db(u_int) or [])
-        except Exception:
-            sess_cnt = 0
-        lines.append(
-            f"• ID: `{u_int}` | Not: **{note_txt}**\n"
-            f"  Süre: {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}` | KEY: `{k_code}`"
-        )
+    if user_lines:
+        lines.extend(user_lines[:20])
+    else:
+        lines.append("Aktif süreli kullanıcı bulunmuyor.")
 
     return "\n".join(lines)
 
@@ -633,7 +905,7 @@ async def _notify_error(
     chat_id,
     stage: str,
     exc: Exception,
-    action_note: str = "Reklama kaldığı yerden devam ediliyor.",
+    action_note: str = "Bağlantı yenilendi, reklama kaldığı yerden kesintisiz devam ediliyor.",
 ):
     err_type = type(exc).__name__ if exc else "Error"
     err_detail = _sanitize_notify_text(exc)
@@ -644,6 +916,25 @@ async def _notify_error(
         f"Durum: {_sanitize_notify_text(action_note)}"
     )
     await _notify_issue(context, chat_id, msg)
+
+
+async def _notify_admin_start_command(context, user):
+    if not context or not user or is_admin(user.id):
+        return
+    full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "İsimsiz"
+    uname_str = f"@{user.username}" if user.username else "Kullanıcı Adı Yok"
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    msg = (
+        f"🟢 **BİR KULLANICI BOTA START VERDİ**\n\n"
+        f"• Ad Soyad: **{full_name}**\n"
+        f"• Kullanıcı Adı: `{uname_str}`\n"
+        f"• Kullanıcı ID: `{user.id}`\n"
+        f"• Tarih / Saat: `{now_str}`"
+    )
+    try:
+        await context.bot.send_message(chat_id=ADMIN_ID, text=msg, parse_mode="Markdown")
+    except Exception:
+        pass
 
 
 def get_keyboard(uid):
@@ -681,10 +972,13 @@ def admin_keyboard():
             InlineKeyboardButton("⏳ Süre Güncelle", callback_data="extend_user_time"),
         ],
         [
+            InlineKeyboardButton("🔢 Hesap Limiti Yönet", callback_data="manage_key_limit"),
             InlineKeyboardButton("📊 Kalan Süreler", callback_data="admin_remaining_times"),
-            InlineKeyboardButton("📋 KEY Listesi & Sahipleri", callback_data="key_list"),
         ],
-        [InlineKeyboardButton("📢 Duyuru Geç", callback_data="admin_broadcast")],
+        [
+            InlineKeyboardButton("📋 KEY Listesi & Sahipleri", callback_data="key_list"),
+            InlineKeyboardButton("📢 Duyuru Geç", callback_data="admin_broadcast"),
+        ],
         [InlineKeyboardButton("⬅ Ana Menü", callback_data="home")],
     ])
 
@@ -692,6 +986,8 @@ def admin_keyboard():
 async def show_home(update, context):
     uid = update.effective_user.id
     username = update.effective_user.username
+    if update.effective_chat:
+        _user_last_chat_id[int(uid)] = int(update.effective_chat.id)
 
     asyncio.create_task(asyncio.to_thread(db.ensure_user, uid, username))
     expiry_str = await asyncio.to_thread(_format_expiry_text, uid)
@@ -717,6 +1013,9 @@ async def show_home(update, context):
 
 async def start(update, context):
     context.user_data.clear()
+    if update.effective_chat and update.effective_user:
+        _user_last_chat_id[int(update.effective_user.id)] = int(update.effective_chat.id)
+    await _notify_admin_start_command(context, update.effective_user)
     await show_home(update, context)
 
 
@@ -786,9 +1085,12 @@ async def _cancel_task_immediately(task_key: str):
 
 
 async def _purge_user_stale_runs(uid: int, target_s_name: str | None = None):
-    stale_keys = [k for k in list(tasks.keys()) if k.startswith(f"{uid}_")]
-    for k in stale_keys:
-        await _cancel_task_immediately(k)
+    if not target_s_name:
+        stale_keys = [k for k in list(tasks.keys()) if k.startswith(f"{uid}_")]
+        for k in stale_keys:
+            await _cancel_task_immediately(k)
+    else:
+        await _cancel_task_immediately(f"{uid}_acc_{target_s_name}")
 
     try:
         user_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid)
@@ -801,21 +1103,25 @@ async def _purge_user_stale_runs(uid: int, target_s_name: str | None = None):
 
 
 async def start_sender(uid, chat_id, context, target_s_name=None, force_restart=True):
-    valid = await asyncio.to_thread(has_valid_access, uid)
+    uid_int = int(uid)
+    if chat_id:
+        _user_last_chat_id[uid_int] = int(chat_id)
+
+    valid = await asyncio.to_thread(has_valid_access, uid_int)
     if not valid:
         return
 
-    _explicitly_stopped_users.discard(int(uid))
-    await _purge_user_stale_runs(uid, target_s_name=None)
+    _explicitly_stopped_users.discard(uid_int)
+    await _purge_user_stale_runs(uid_int, target_s_name=target_s_name)
 
-    await asyncio.to_thread(db.set_user, uid, is_running=1)
+    await asyncio.to_thread(db.set_user, uid_int, is_running=1)
     if not target_s_name:
-        task_key = f"{uid}_auto_all_accounts"
+        task_key = f"{uid_int}_auto_all_accounts"
     else:
         await asyncio.to_thread(_set_single_account_state, target_s_name, True)
-        task_key = f"{uid}_acc_{target_s_name}"
+        task_key = f"{uid_int}_acc_{target_s_name}"
 
-    tasks[task_key] = asyncio.create_task(sender_loop(uid, context, chat_id, target_s_name))
+    tasks[task_key] = asyncio.create_task(sender_loop(uid_int, context, chat_id or uid_int, target_s_name))
 
 
 async def _build_telethon_client(s_string):
@@ -824,10 +1130,10 @@ async def _build_telethon_client(s_string):
         StringSession(clean_string),
         API_ID,
         API_HASH,
-        connection_retries=4,
+        connection_retries=5,
         retry_delay=2,
-        auto_reconnect=False,
-        timeout=20,
+        auto_reconnect=True,
+        timeout=25,
     )
 
 
@@ -872,14 +1178,14 @@ async def _send_login_code_to_phone(uid: int, raw_phone: str):
         StringSession(),
         API_ID,
         API_HASH,
-        connection_retries=3,
+        connection_retries=4,
         retry_delay=2,
-        auto_reconnect=False,
-        timeout=20,
+        auto_reconnect=True,
+        timeout=25,
     )
     try:
-        await asyncio.wait_for(login_client.connect(), timeout=20)
-        sent = await asyncio.wait_for(login_client.send_code_request(phone_clean), timeout=20)
+        await asyncio.wait_for(login_client.connect(), timeout=25)
+        sent = await asyncio.wait_for(login_client.send_code_request(phone_clean), timeout=25)
         pending[uid] = {
             "client": login_client,
             "phone": phone_clean,
@@ -939,13 +1245,13 @@ async def _verify_and_save_string_session(uid, s_string):
         StringSession(clean_string),
         API_ID,
         API_HASH,
-        connection_retries=3,
+        connection_retries=4,
         retry_delay=2,
-        auto_reconnect=False,
-        timeout=20,
+        auto_reconnect=True,
+        timeout=25,
     )
     try:
-        await asyncio.wait_for(verify_client.connect(), timeout=20)
+        await asyncio.wait_for(verify_client.connect(), timeout=25)
         return await _finalize_logged_in_client(uid, verify_client, "")
     finally:
         await _safe_disconnect(verify_client)
@@ -955,7 +1261,7 @@ async def _ensure_client_connected(client, s_string, phone):
     if client is None:
         client = await _build_telethon_client(s_string)
     if not client.is_connected():
-        await asyncio.wait_for(client.connect(), timeout=20)
+        await asyncio.wait_for(client.connect(), timeout=25)
 
     last_exc = None
     for _ in range(3):
@@ -971,12 +1277,15 @@ async def _ensure_client_connected(client, s_string, phone):
             raise
         except Exception as exc:
             last_exc = exc
+            if _is_connection_drop_error(exc):
+                await _safe_disconnect(client)
+                client = await _build_telethon_client(s_string)
             if not client.is_connected():
                 try:
-                    await asyncio.wait_for(client.connect(), timeout=20)
+                    await asyncio.wait_for(client.connect(), timeout=25)
                 except Exception:
                     pass
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(1.5)
 
     try:
         await asyncio.wait_for(client.get_messages("me", limit=1), timeout=15)
@@ -1004,7 +1313,7 @@ async def _ensure_client_connected(client, s_string, phone):
         last_exc = exc
 
     await _safe_disconnect(client)
-    raise RuntimeError(f"Geçici bağlantı/doğrulama zaman aşımı ({phone}): {last_exc}")
+    raise RuntimeError(f"Geçici bağlantı/doğrulama yenileniyor ({phone}): {last_exc}")
 
 
 async def _send_single_message(client, s_string, phone, group_id, ad_text, ad_entities):
@@ -1017,7 +1326,7 @@ async def _send_single_message(client, s_string, phone, group_id, ad_text, ad_en
         kwargs = {"formatting_entities": parsed_entities, "parse_mode": None} if parsed_entities else {"parse_mode": None}
 
     try:
-        await asyncio.wait_for(client.send_message(group_id, payload_text, **kwargs), timeout=12)
+        await asyncio.wait_for(client.send_message(group_id, payload_text, **kwargs), timeout=15)
         return client
     except asyncio.CancelledError:
         raise
@@ -1027,11 +1336,11 @@ async def _send_single_message(client, s_string, phone, group_id, ad_text, ad_en
         if _is_write_restricted_error(exc):
             raise
         if _is_connection_drop_error(exc):
-            log.warning(f"Bağlantı koptu ({phone}), yeniden bağlanıp aynı grupta devam ediliyor: {exc}")
+            log.warning(f"Bağlantı koptu ({phone}), temiz oturumla yenilenip reklama devam ediliyor: {exc}")
         await _safe_disconnect(client)
         await asyncio.sleep(2.0)
         client = await _ensure_client_connected(None, s_string, phone)
-        await asyncio.wait_for(client.send_message(group_id, payload_text, **kwargs), timeout=12)
+        await asyncio.wait_for(client.send_message(group_id, payload_text, **kwargs), timeout=15)
         return client
 
 
@@ -1053,7 +1362,7 @@ async def _sleep_exact_seconds(seconds, uid, task_key, target_s_name):
         if (now_mono - last_running_check) >= 2.0:
             last_running_check = now_mono
             u_info = await asyncio.to_thread(db.get_user, uid)
-            if (u_info or {}).get("is_running", 0) == 0:
+            if (u_info or {}).get("is_running", 0) == 0 and int(uid) in _explicitly_stopped_users:
                 raise asyncio.CancelledError()
 
         remaining = target_mono - time.monotonic()
@@ -1099,35 +1408,32 @@ def _is_unauthorized_session_error(err: Exception) -> bool:
 
 
 async def sender_loop(uid, context, chat_id, target_s_name=None):
-    task_key = f"{uid}_auto_all_accounts" if not target_s_name else f"{uid}_acc_{target_s_name}"
+    uid_int = int(uid)
+    task_key = f"{uid_int}_auto_all_accounts" if not target_s_name else f"{uid_int}_acc_{target_s_name}"
     active_clients = {}
     tour_index = 0
 
     try:
         while True:
-            if int(uid) in _explicitly_stopped_users:
+            if uid_int in _explicitly_stopped_users:
                 break
             if tasks.get(task_key) is not asyncio.current_task():
                 break
 
-            valid = await asyncio.to_thread(has_valid_access, uid)
+            valid = await asyncio.to_thread(has_valid_access, uid_int)
             if not valid:
                 await _notify_issue(
                     context,
                     chat_id,
                     "⚠️ ŞU SORUN ÇIKTI (Lisans Kontrolü):\nHata: LicenseExpiredOrMissing\nDetay: Aktif lisans bulunamadi\nDurum: 15 saniye sonra tekrar kontrol edilecek, sistem kapanmiyor.",
                 )
-                await _sleep_exact_seconds(15, uid, task_key, target_s_name)
+                await _sleep_exact_seconds(15, uid_int, task_key, target_s_name)
                 continue
 
-            user_data = await asyncio.to_thread(db.get_user, uid)
-            if (user_data or {}).get("is_running", 0) == 0:
-                break
-            if task_key not in tasks:
-                break
+            await asyncio.to_thread(db.set_user, uid_int, is_running=1)
 
             try:
-                db_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid)
+                db_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid_int)
                 if target_s_name:
                     active_sessions = [
                         (s[0], s[1], s[2])
@@ -1142,19 +1448,16 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     ]
 
                 if not active_sessions:
-                    await _sleep_exact_seconds(15, uid, task_key, target_s_name)
+                    await _sleep_exact_seconds(15, uid_int, task_key, target_s_name)
                     continue
 
                 tour_index += 1
                 log.info(f"[{task_key}] Tur #{tour_index} başladı | hesap sayısı: {len(active_sessions)}")
 
                 for s_name, phone, s_string in active_sessions:
-                    if int(uid) in _explicitly_stopped_users:
+                    if uid_int in _explicitly_stopped_users:
                         raise asyncio.CancelledError()
-                    if task_key not in tasks or tasks.get(task_key) is not asyncio.current_task():
-                        raise asyncio.CancelledError()
-                    u_chk = await asyncio.to_thread(db.get_user, uid)
-                    if (u_chk or {}).get("is_running", 0) == 0:
+                    if tasks.get(task_key) is not asyncio.current_task():
                         raise asyncio.CancelledError()
 
                     client = active_clients.get(s_name)
@@ -1164,7 +1467,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
-                        log.error(f"Client bağlantı hatası ({phone}): {e}")
+                        log.error(f"Client bağlantı hatası ({phone}), oturum yenilenip devam edilecek: {e}")
                         await _safe_disconnect(client)
                         active_clients.pop(s_name, None)
                         clients.pop(s_name, None)
@@ -1185,9 +1488,9 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                             await _notify_error(
                                 context,
                                 chat_id,
-                                f"Baglanti - {phone}",
+                                f"Baglanti Yenileme - {phone}",
                                 e,
-                                "Reklama kaldigi yerden devam ediliyor.",
+                                "Oturum yenileniyor, reklama kaldigi yerden devam ediliyor.",
                             )
                         continue
 
@@ -1211,12 +1514,14 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
+                            await _safe_disconnect(client)
+                            active_clients.pop(s_name, None)
                             await _notify_error(
                                 context,
                                 chat_id,
                                 f"Kayitli Mesaj - {phone}",
                                 e,
-                                "Reklama kaldigi yerden devam ediliyor.",
+                                "Baglanti yenilenip reklama kaldigi yerden devam ediliyor.",
                             )
 
                     if not ad_text:
@@ -1230,9 +1535,9 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     try:
                         groups = []
                         async for dialog in client.iter_dialogs():
-                            if int(uid) in _explicitly_stopped_users:
+                            if uid_int in _explicitly_stopped_users:
                                 raise asyncio.CancelledError()
-                            if task_key not in tasks or tasks.get(task_key) is not asyncio.current_task():
+                            if tasks.get(task_key) is not asyncio.current_task():
                                 raise asyncio.CancelledError()
                             if dialog.is_group or (dialog.is_channel and getattr(dialog.entity, "megagroup", False)):
                                 groups.append(dialog)
@@ -1253,7 +1558,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     if not groups:
                         continue
 
-                    user_bl = blacklisted_groups.get(uid, set())
+                    user_bl = blacklisted_groups.get(uid_int, set())
                     acc_bl_raw = await asyncio.to_thread(db.get_account_blacklist_db, s_name)
                     acc_bl_ids = set(acc_bl_raw or [])
                     acc_restricted = restricted_groups_by_account.get(s_name, {})
@@ -1261,12 +1566,9 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     failed_group_list = []
 
                     for idx, group in enumerate(groups):
-                        if int(uid) in _explicitly_stopped_users:
+                        if uid_int in _explicitly_stopped_users:
                             raise asyncio.CancelledError()
-                        if task_key not in tasks or tasks.get(task_key) is not asyncio.current_task():
-                            raise asyncio.CancelledError()
-                        u_chk2 = await asyncio.to_thread(db.get_user, uid)
-                        if (u_chk2 or {}).get("is_running", 0) == 0:
+                        if tasks.get(task_key) is not asyncio.current_task():
                             raise asyncio.CancelledError()
 
                         g_id, g_title = str(group.id), getattr(group, "title", "Grup")
@@ -1302,7 +1604,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                                         exc,
                                         f"{wait_sec} saniye bekleniyor, bitince ayni gruptan reklama devam edecek.",
                                     )
-                                    await _sleep_exact_seconds(wait_sec, uid, task_key, target_s_name)
+                                    await _sleep_exact_seconds(wait_sec, uid_int, task_key, target_s_name)
                                 except Exception as exc:
                                     if _is_write_restricted_error(exc):
                                         _add_restricted_group(s_name, g_id, g_title, str(exc))
@@ -1313,71 +1615,53 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                                             chat_id,
                                             f"Yazma Kisiti / Mute - {phone} ({g_title})",
                                             exc,
-                                            "Grup 'Yazilamayan / Muteli Gruplar' listesine alindi.",
+                                            "Grup 'Yazilamayan / Muteli Gruplar' listesine alindi, reklama devam ediliyor.",
                                         )
                                         break
-                                    if _is_connection_drop_error(exc):
+
+                                    await _safe_disconnect(client)
+                                    active_clients.pop(s_name, None)
+                                    await _sleep_exact_seconds(2, uid_int, task_key, target_s_name)
+                                    try:
+                                        client = await _ensure_client_connected(None, s_string, phone)
+                                        active_clients[s_name] = client
+                                        client = await _send_single_message(
+                                            client, s_string, phone, group.id, ad_text, ad_entities
+                                        )
+                                        active_clients[s_name] = client
+                                        success_count += 1
+                                        did_send = True
+                                        break
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except FloodWaitError:
+                                        continue
+                                    except Exception as retry_exc:
+                                        if _is_write_restricted_error(retry_exc):
+                                            _add_restricted_group(s_name, g_id, g_title, str(retry_exc))
+                                        await _safe_disconnect(client)
+                                        active_clients.pop(s_name, None)
+                                        fail_count += 1
+                                        failed_group_list.append(g_title)
                                         await _notify_error(
                                             context,
                                             chat_id,
-                                            f"Baglanti Kopmasi - {phone} ({g_title})",
-                                            exc,
-                                            "Yeniden baglanip kaldigi yerden reklama devam ediliyor.",
+                                            f"Oturum Yenilendi - {phone} ({g_title})",
+                                            retry_exc,
+                                            "Baglanti sifirlandi, siradaki grupla reklama kesintisiz devam ediliyor.",
                                         )
-                                        await _safe_disconnect(client)
-                                        active_clients.pop(s_name, None)
-                                        await _sleep_exact_seconds(3, uid, task_key, target_s_name)
-                                        try:
-                                            client = await _ensure_client_connected(None, s_string, phone)
-                                            active_clients[s_name] = client
-                                            client = await _send_single_message(
-                                                client, s_string, phone, group.id, ad_text, ad_entities
-                                            )
-                                            active_clients[s_name] = client
-                                            success_count += 1
-                                            did_send = True
-                                            break
-                                        except asyncio.CancelledError:
-                                            raise
-                                        except FloodWaitError:
-                                            continue
-                                        except Exception as retry_exc:
-                                            if _is_write_restricted_error(retry_exc):
-                                                _add_restricted_group(s_name, g_id, g_title, str(retry_exc))
-                                            fail_count += 1
-                                            failed_group_list.append(g_title)
-                                            await _notify_error(
-                                                context,
-                                                chat_id,
-                                                f"Gonderim Hatasi - {phone} ({g_title})",
-                                                retry_exc,
-                                                "Siradaki grupla reklama devam ediliyor.",
-                                            )
-                                            break
-                                    fail_count += 1
-                                    failed_group_list.append(g_title)
-                                    await _notify_error(
-                                        context,
-                                        chat_id,
-                                        f"Mesaj Gonderimi - {phone} ({g_title})",
-                                        exc,
-                                        "Bu grup atlanip reklama devam ediliyor.",
-                                    )
-                                    break
+                                        break
 
-                        group_interval = await _get_effective_delay(uid, s_name)
+                        group_interval = await _get_effective_delay(uid_int, s_name)
                         if did_send and group_interval > 0 and idx < len(groups) - 1:
-                            await _sleep_exact_seconds(group_interval, uid, task_key, target_s_name)
+                            await _sleep_exact_seconds(group_interval, uid_int, task_key, target_s_name)
 
                     failed_reports_cache[s_name] = failed_group_list
-                    loop_interval = await _get_effective_loop(uid, s_name)
+                    loop_interval = await _get_effective_loop(uid_int, s_name)
 
-                    if int(uid) in _explicitly_stopped_users:
+                    if uid_int in _explicitly_stopped_users:
                         raise asyncio.CancelledError()
-                    if task_key not in tasks or tasks.get(task_key) is not asyncio.current_task():
-                        raise asyncio.CancelledError()
-                    u_chk3 = await asyncio.to_thread(db.get_user, uid)
-                    if (u_chk3 or {}).get("is_running", 0) == 0:
+                    if tasks.get(task_key) is not asyncio.current_task():
                         raise asyncio.CancelledError()
 
                     report_text = (
@@ -1392,7 +1676,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
 
                     await _safe_disconnect(active_clients.pop(s_name, None))
                     if loop_interval > 0:
-                        await _sleep_exact_seconds(loop_interval, uid, task_key, target_s_name)
+                        await _sleep_exact_seconds(loop_interval, uid_int, task_key, target_s_name)
 
             except asyncio.CancelledError:
                 raise
@@ -1405,9 +1689,9 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                     chat_id,
                     "Tur Dongusu",
                     tour_err,
-                    "10 saniye sonra reklama kaldigi yerden devam edilecek.",
+                    "Baglanti yenileniyor, 5 saniye sonra reklama kaldigi yerden devam edilecek.",
                 )
-                await asyncio.sleep(10)
+                await asyncio.sleep(5)
 
     except asyncio.CancelledError:
         pass
@@ -1417,11 +1701,9 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
             chat_id,
             "Ana Dongu",
             e,
-            "10 saniye sonra dongu yeniden baslatilacak.",
+            "5 saniye sonra dongu yeniden baslatilip reklama devam edilecek.",
         )
-        await asyncio.sleep(10)
-        if int(uid) not in _explicitly_stopped_users and tasks.get(task_key) is asyncio.current_task():
-            tasks[task_key] = asyncio.create_task(sender_loop(uid, context, chat_id, target_s_name))
+        await asyncio.sleep(5)
     finally:
         for _, c in list(active_clients.items()):
             await _safe_disconnect(c)
@@ -1429,24 +1711,34 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
         if tasks.get(task_key) is asyncio.current_task():
             tasks.pop(task_key, None)
 
+        if uid_int not in _explicitly_stopped_users:
+            await asyncio.sleep(2)
+            still_valid = await asyncio.to_thread(has_valid_access, uid_int)
+            if still_valid and uid_int not in _explicitly_stopped_users:
+                new_key = f"{uid_int}_auto_all_accounts" if not target_s_name else f"{uid_int}_acc_{target_s_name}"
+                if new_key not in tasks or tasks[new_key].done():
+                    tasks[new_key] = asyncio.create_task(sender_loop(uid_int, context, chat_id, target_s_name))
+
 
 async def stop_sender(uid, chat_id, context, target_s_name=None):
-    _explicitly_stopped_users.add(int(uid))
+    uid_int = int(uid)
     if not target_s_name:
-        await asyncio.to_thread(db.set_user, uid, is_running=0)
+        _explicitly_stopped_users.add(uid_int)
+        await asyncio.to_thread(db.set_user, uid_int, is_running=0)
         try:
-            user_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid)
+            user_sessions = await asyncio.to_thread(db.get_user_sessions_db, uid_int)
             for s_name, _, _ in user_sessions or []:
                 await asyncio.to_thread(_set_single_account_state, str(s_name), False)
         except Exception:
             pass
-        keys_to_stop = [k for k in list(tasks.keys()) if k.startswith(f"{uid}_")]
+        keys_to_stop = [k for k in list(tasks.keys()) if k.startswith(f"{uid_int}_")]
     else:
         await asyncio.to_thread(_set_single_account_state, target_s_name, False)
-        keys_to_stop = [f"{uid}_acc_{target_s_name}"]
-        remaining_running = await asyncio.to_thread(_get_running_single_accounts_for_user, uid)
-        if not remaining_running and f"{uid}_auto_all_accounts" not in tasks:
-            await asyncio.to_thread(db.set_user, uid, is_running=0)
+        keys_to_stop = [f"{uid_int}_acc_{target_s_name}"]
+        remaining_running = await asyncio.to_thread(_get_running_single_accounts_for_user, uid_int)
+        if not remaining_running and f"{uid_int}_auto_all_accounts" not in tasks:
+            _explicitly_stopped_users.add(uid_int)
+            await asyncio.to_thread(db.set_user, uid_int, is_running=0)
 
     for key in keys_to_stop:
         await _cancel_task_immediately(key)
@@ -1461,8 +1753,45 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
         pass
 
 
+async def _background_auto_keepalive_watcher(application):
+    """Deploy veya restart sonrası aktif kullanıcıların reklam döngülerinin kesintisiz devam etmesini sağlar."""
+    await asyncio.sleep(4)
+    while True:
+        try:
+            raw_users = []
+            for fn_name in ("get_all_users", "list_users"):
+                fn = getattr(db, fn_name, None)
+                if callable(fn):
+                    res = await asyncio.to_thread(fn) or []
+                    for item in res:
+                        if isinstance(item, (tuple, list)) and item:
+                            raw_users.append(int(item[0]))
+                        elif isinstance(item, dict) and (item.get("user_id") or item.get("id")):
+                            raw_users.append(int(item.get("user_id") or item.get("id")))
+                        elif isinstance(item, (int, str)) and str(item).isdigit():
+                            raw_users.append(int(item))
+                    break
+
+            for u_int in set(raw_users):
+                if u_int in _explicitly_stopped_users:
+                    continue
+                u_info = await asyncio.to_thread(db.get_user, u_int) or {}
+                if u_info.get("is_running", 0) == 1 and await asyncio.to_thread(has_valid_access, u_int):
+                    has_live_task = any(
+                        k.startswith(f"{u_int}_") and t and not t.done()
+                        for k, t in list(tasks.items())
+                    )
+                    if not has_live_task:
+                        target_chat = _user_last_chat_id.get(u_int, u_int)
+                        log.info(f"Deploy/restart sonrası kullanıcı {u_int} için reklam otomatik başlatılıyor...")
+                        await start_sender(u_int, target_chat, application, target_s_name=None, force_restart=True)
+        except Exception as watch_err:
+            log.warning(f"Otomatik devam kontrolü: {watch_err}")
+        await asyncio.sleep(15)
+
+
 async def resume_active_users_background(application):
-    log.info("Açılışta otomatik başlatma kapalı: yalnızca kullanıcı Başlat komutu/butonu verdiğinde çalışacak.")
+    asyncio.create_task(_background_auto_keepalive_watcher(application))
 
 
 async def post_init(application):
@@ -1516,9 +1845,13 @@ async def button(update, context):
     except Exception:
         pass
     uid, action = q.from_user.id, q.data
+    if q.message:
+        _user_last_chat_id[int(uid)] = int(q.message.chat_id)
     asyncio.create_task(asyncio.to_thread(db.ensure_user, uid, q.from_user.username))
 
-    if action == "home":
+    if action == "ignore":
+        return
+    elif action == "home":
         await _cleanup_pending_login(uid)
         await show_home(update, context)
     elif action == "guide_menu":
@@ -1784,21 +2117,55 @@ async def button(update, context):
     elif action == "extend_user_time" and is_admin(uid):
         context.user_data["flow"] = "admin_extend_user_days"
         await q.edit_message_text(
-            "⏳ **Lisans / KEY Süresi Güncelleme (İptal Etmeden)**\n\n"
-            "Mevcut lisansı iptal etmeden doğrudan süre eklemek için format:\n"
-            "`KullanıcıID,EklenecekGün`\n"
-            "Örnek: `123456789,15`",
+            "⏳ **KEY ile Hızlı Süre Güncelleme (İptal Etmeden)**\n\n"
+            "ID ile uğraşmadan doğrudan KEY kodunu yazabilirsin:\n"
+            "• Sadece KEY yazarsan varsayılan `+15 Gün` eklenir: `FKD-XXXXXXXXXX`\n"
+            "• Gün eklemek için: `FKD-XXXXXXXXXX,15`\n"
+            "• Süreyi doğrudan eşitlemek için: `FKD-XXXXXXXXXX,=20`",
+            parse_mode="Markdown",
+            reply_markup=admin_keyboard(),
+        )
+    elif action == "manage_key_limit" and is_admin(uid):
+        context.user_data["flow"] = "admin_manage_account_limit"
+        await q.edit_message_text(
+            "🔢 **KEY Hesap Limitini Artır / Düşür / Eşitle**\n\n"
+            "KEY kodunu yazıp hesap hakkını sonradan kolayca yönetebilirsin:\n"
+            "• `+1` hesap eklemek için: `FKD-XXXXXXXXXX,+1` veya `FKD-XXXXXXXXXX,1`\n"
+            "• `-1` hesap düşürmek için: `FKD-XXXXXXXXXX,-1`\n"
+            "• Doğrudan sayıya eşitlemek için: `FKD-XXXXXXXXXX,=3`",
             parse_mode="Markdown",
             reply_markup=admin_keyboard(),
         )
     elif action == "admin_remaining_times" and is_admin(uid):
         report_txt = await asyncio.to_thread(_build_licensed_users_report)
         await q.edit_message_text(report_txt[:3900], parse_mode="Markdown", reply_markup=admin_keyboard())
+    elif action.startswith("view_key_") and is_admin(uid):
+        target_code = action.replace("view_key_", "", 1)
+        all_rows = await asyncio.to_thread(_get_all_licenses_merged)
+        matched = next((r for r in all_rows if str(r.get("code")) == target_code), None)
+        if matched:
+            detail_txt = (
+                f"🔑 **KEY DETAYI (KOPYALANABİLİR)**\n\n"
+                f"• Kod: `{matched['code']}`\n"
+                f"• İsim / Not: **{matched.get('note', 'İsimsiz')}**\n"
+                f"• Tanımlı Süre: **{matched.get('duration_days', 0)} Gün**\n"
+                f"• Eklenebilecek Hesap Limiti: **{_get_key_account_limit(matched)} Hesap**\n"
+                f"• Kullanım Sahibi: `{matched.get('used_by') or 'Henüz Kullanılmadı'}`"
+            )
+        else:
+            detail_txt = f"🔑 **KEY KODU:** `{target_code}`"
+        kb_det = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 Bu KEY'i İptal Et", callback_data=f"rev_key_{target_code}")],
+            [InlineKeyboardButton("⬅ KEY Listesine Dön", callback_data="key_list")],
+        ])
+        await q.edit_message_text(detail_txt, parse_mode="Markdown", reply_markup=kb_det)
     elif action == "key_list" and is_admin(uid):
         await admin_panel_refresh(q)
     elif action.startswith("rev_key_") and is_admin(uid):
         k_code = action.replace("rev_key_", "")
         await asyncio.to_thread(db.revoke_license, k_code)
+        _key_metadata_cache.pop(k_code, None)
+        _key_metadata_cache.pop(k_code.upper(), None)
         try:
             await q.answer(f"🔑 Key iptal edildi: {k_code}", show_alert=True)
         except Exception:
@@ -1825,26 +2192,34 @@ async def button(update, context):
 
 
 async def admin_panel_refresh(q):
-    rows = await asyncio.to_thread(db.list_licenses)
+    rows = await asyncio.to_thread(_get_all_licenses_merged)
     kb_list = []
+    lines = ["📋 **KEY LİSTESİ VE SAHİPLERİ (KOPYALANABİLİR)**\n"]
     for r in rows or []:
         code = r["code"]
         note = r.get("note", "İsimsiz")
         lim = _get_key_account_limit(r)
         status_icon = "🟢 Aktif" if not r["is_used"] else "🔴 Kullanıldı"
+        lines.append(f"• **{note}** (`{r['duration_days']}g`, **{lim} Hesap Limiti**) - {status_icon}\n  Kopyala: `{code}`")
         kb_list.append([
             InlineKeyboardButton(
-                f"{note} | {code} ({r['duration_days']}g, {lim}h) - {status_icon}",
-                callback_data="ignore",
+                f"🔎 {note[:14]} | {code}",
+                callback_data=f"view_key_{code}",
             ),
             InlineKeyboardButton("🗑 İptal Et", callback_data=f"rev_key_{code}"),
         ])
     kb_list.append([InlineKeyboardButton("⬅ Ana Menü", callback_data="home")])
-    await q.edit_message_text("📋 **KEY LİSTESİ VE SAHİPLERİ**", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb_list))
+    await q.edit_message_text(
+        "\n".join(lines)[:3900],
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(kb_list),
+    )
 
 
 async def text_handler(update, context):
     uid = update.effective_user.id
+    if update.effective_chat:
+        _user_last_chat_id[int(uid)] = int(update.effective_chat.id)
     raw_input = update.effective_message.text if update.effective_message.text else ""
     text = raw_input.strip()
     flow = context.user_data.get("flow")
@@ -1950,10 +2325,10 @@ async def text_handler(update, context):
             await asyncio.to_thread(_safe_create_license, code, days, note, account_limit)
             context.user_data.clear()
             await update.effective_message.reply_text(
-                f"✅ **KEY Üretildi:** `{code}`\n"
+                f"✅ **KEY Üretildi (Kopyalamak için dokun):**\n`{code}`\n\n"
                 f"• Sahip/Not: **{note}**\n"
                 f"• Süre: **{days} Gün**\n"
-                f"• Hesap Limiti: **{account_limit} Hesap**",
+                f"• Eklenebilecek Hesap Limiti: **{account_limit} Hesap**",
                 parse_mode="Markdown",
                 reply_markup=admin_keyboard(),
             )
@@ -1961,40 +2336,48 @@ async def text_handler(update, context):
             await update.effective_message.reply_text("❌ Gün sayısı ve hesap limiti sayı olmalıdır.")
         return
 
+    if flow == "admin_manage_account_limit" and is_admin(uid):
+        try:
+            etiket, new_lim = await asyncio.to_thread(_update_key_and_user_account_limit, text)
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                f"✅ **KEY Hesap Limiti Güncellendi!**\n\n"
+                f"• Hedef: {etiket}\n"
+                f"• Yeni Eklenebilecek Hesap Limiti: **{new_lim} Hesap**",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+        except ValueError as ve:
+            await update.effective_message.reply_text(f"❌ {ve}", parse_mode="Markdown")
+        return
+
     if flow == "admin_extend_user_days" and is_admin(uid):
         try:
-            parts = [p.strip() for p in text.split(",")]
-            if len(parts) != 2:
-                await update.effective_message.reply_text(
-                    "❌ Hatalı format! `KullanıcıID,EklenecekGün` şeklinde yazın (örnek: `123456789,15`).",
-                    parse_mode="Markdown",
-                )
-                return
-            target_uid = int(parts[0])
-            extra_days = int(parts[1])
-            if extra_days <= 0:
-                await update.effective_message.reply_text("❌ Eklenecek gün sayısı 1 veya daha büyük olmalıdır.")
-                return
-            new_expiry_txt = await asyncio.to_thread(_extend_user_license_days, target_uid, extra_days)
+            etiket, target_uid, days_arg, _ = await asyncio.to_thread(_resolve_target_from_key_or_input, text)
+            if target_uid is not None:
+                new_expiry_txt = await asyncio.to_thread(_update_user_license_days, target_uid, days_arg)
+                try:
+                    await context.bot.send_message(
+                        chat_id=target_uid,
+                        text=f"🎉 Lisans süreniz güncellendi (`{days_arg}`)!\n🛡 Yeni Durum: {new_expiry_txt}",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
+            else:
+                new_expiry_txt = f"🟢 Güncellendi ({days_arg})"
+
             context.user_data.clear()
             await update.effective_message.reply_text(
                 f"✅ **Süre Güncellendi (KEY İptal Edilmedi)!**\n"
-                f"• Kullanıcı ID: `{target_uid}`\n"
-                f"• Eklenen Süre: `+{extra_days} Gün`\n"
+                f"• Hedef: {etiket}\n"
+                f"• İşlem: `{days_arg}`\n"
                 f"• Yeni Durum: {new_expiry_txt}",
                 parse_mode="Markdown",
                 reply_markup=admin_keyboard(),
             )
-            try:
-                await context.bot.send_message(
-                    chat_id=target_uid,
-                    text=f"🎉 Lisans sürenize **+{extra_days} gün** eklendi!\n🛡 Yeni Durum: {new_expiry_txt}",
-                    parse_mode="Markdown",
-                )
-            except Exception:
-                pass
-        except ValueError:
-            await update.effective_message.reply_text("❌ Kullanıcı ID ve gün sayısı tam sayı olmalıdır.")
+        except ValueError as ve:
+            await update.effective_message.reply_text(f"❌ {ve}")
         return
 
     if flow == "admin_broadcast_msg" and is_admin(uid):
