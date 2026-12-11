@@ -95,10 +95,14 @@ def has_valid_access(uid):
     return is_admin(uid) or db.license_valid(uid, ADMIN_ID)
 
 
-async def _db(fn, *args, timeout: float = 2.5, default=None, **kwargs):
+async def _db(fn, *args, timeout: float = 8.0, default=None, **kwargs):
     try:
         return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
-    except Exception:
+    except asyncio.TimeoutError:
+        log.warning(f"DB timeout ({timeout}s): {getattr(fn, '__name__', str(fn))}")
+        return default
+    except Exception as e:
+        log.error(f"DB error in {getattr(fn, '__name__', str(fn))}: {e}")
         return default
 
 
@@ -978,8 +982,8 @@ async def show_home(update, context):
     if update.effective_chat:
         _user_last_chat_id[int(uid)] = int(update.effective_chat.id)
 
-    asyncio.create_task(_db(db.ensure_user, uid, username, timeout=2.0))
-    expiry_str = await _db(_format_expiry_text, uid, timeout=1.5, default="🟢 Aktif")
+    asyncio.create_task(_db(db.ensure_user, uid, username, timeout=5.0))
+    expiry_str = await _db(_format_expiry_text, uid, timeout=5.0, default="🟢 Aktif")
 
     text = (
         "⚡ **FARKETMEZDA PLATINUM OTO REKLAM** ⚡\n"
@@ -1014,7 +1018,7 @@ async def unmute_group_command(update, context):
     uid = update.effective_user.id
     args = context.args or []
     query_txt = " ".join(args).strip().lower()
-    db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[]) or []
+    db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[]) or []
     s_names = [str(row[0]) for row in db_sessions]
 
     if not query_txt:
@@ -1095,14 +1099,14 @@ async def start_sender(uid, chat_id, context, target_s_name=None, force_restart=
     if chat_id:
         _user_last_chat_id[uid_int] = int(chat_id)
 
-    valid = await _db(has_valid_access, uid_int, timeout=2.0, default=True)
+    valid = await _db(has_valid_access, uid_int, timeout=5.0, default=True)
     if not valid:
         return
 
     _explicitly_stopped_users.discard(uid_int)
     _purge_user_stale_runs_nowait(uid_int, target_s_name=target_s_name)
 
-    await _db(db.set_user, uid_int, is_running=1, timeout=2.0)
+    await _db(db.set_user, uid_int, is_running=1, timeout=5.0)
     if not target_s_name:
         task_key = f"{uid_int}_auto_all_accounts"
     else:
@@ -1186,7 +1190,7 @@ async def _send_login_code_to_phone(uid: int, raw_phone: str):
 
 
 async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fallback_phone: str):
-    can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=2.5, default=(True, 0, 1))
+    can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
     if not can_add:
         raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_cnt}/{limit_cnt}). Yeni hesap için ek hesap hakkı tanımlanmalıdır.")
 
@@ -1195,10 +1199,10 @@ async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fal
         raise RuntimeError("Oturum doğrulaması tamamlanamadı.")
 
     s_name = f"SESSION_{uid}_{me_user.id}"
-    existing_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.5, default=[]) or []
+    existing_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[]) or []
     existing_names = {str(row[0]) for row in existing_sessions}
     if s_name not in existing_names:
-        can_add_now, cur_now, lim_now = await _db(_can_user_add_more_accounts, uid, timeout=2.5, default=(True, 0, 1))
+        can_add_now, cur_now, lim_now = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
         if not can_add_now:
             raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_now}/{lim_now}).")
 
@@ -1215,13 +1219,13 @@ async def _finalize_logged_in_client(uid: int, login_client: TelegramClient, fal
         raise RuntimeError("StringSession metni oluşturulamadı.")
     username = me_user.username if me_user.username else ""
 
-    await _db(db.save_session_db, uid, s_name, display_phone, final_string, username=username, timeout=3.0)
+    await _db(db.save_session_db, uid, s_name, display_phone, final_string, username=username, timeout=6.0)
     clients.pop(s_name, None)
     return s_name, display_phone, username
 
 
 async def _verify_and_save_string_session(uid, s_string):
-    can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=2.5, default=(True, 0, 1))
+    can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
     if not can_add:
         raise RuntimeError(f"Hesap ekleme limitiniz dolu ({cur_cnt}/{limit_cnt}). Yeni hesap için ek hesap hakkı tanımlanmalıdır.")
 
@@ -1333,10 +1337,10 @@ async def _sleep_exact_seconds(seconds, uid, task_key, target_s_name):
 
 
 async def _get_effective_delay(uid: int, s_name: str) -> int:
-    val = await _db(db.get_account_delay, s_name, timeout=1.5, default=None)
+    val = await _db(db.get_account_delay, s_name, timeout=5.0, default=None)
     if val is not None:
         return max(0, int(val))
-    u_info = await _db(db.get_user, uid, timeout=1.5, default={}) or {}
+    u_info = await _db(db.get_user, uid, timeout=5.0, default={}) or {}
     raw_user_delay = u_info.get("interval_seconds")
     if raw_user_delay is not None:
         return max(0, int(raw_user_delay))
@@ -1344,10 +1348,10 @@ async def _get_effective_delay(uid: int, s_name: str) -> int:
 
 
 async def _get_effective_loop(uid: int, s_name: str) -> int:
-    val = await _db(db.get_account_loop, s_name, timeout=1.5, default=None)
+    val = await _db(db.get_account_loop, s_name, timeout=5.0, default=None)
     if val is not None:
         return max(0, int(val))
-    u_info = await _db(db.get_user, uid, timeout=1.5, default={}) or {}
+    u_info = await _db(db.get_user, uid, timeout=5.0, default={}) or {}
     raw_user_loop = u_info.get("loop_interval_seconds")
     if raw_user_loop is not None:
         return max(0, int(raw_user_loop))
@@ -1381,7 +1385,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
             if tasks.get(task_key) is not asyncio.current_task():
                 break
 
-            valid = await _db(has_valid_access, uid_int, timeout=2.0, default=True)
+            valid = await _db(has_valid_access, uid_int, timeout=5.0, default=True)
             if not valid:
                 await _notify_issue(
                     context,
@@ -1392,7 +1396,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                 continue
 
             try:
-                db_sessions = await _db(db.get_user_sessions_db, uid_int, timeout=2.0, default=[])
+                db_sessions = await _db(db.get_user_sessions_db, uid_int, timeout=5.0, default=[])
                 if target_s_name:
                     active_sessions = [
                         (s[0], s[1], s[2])
@@ -1431,7 +1435,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                         clients.pop(s_name, None)
                         if _is_unauthorized_session_error(e):
                             _set_single_account_state(s_name, False)
-                            asyncio.create_task(_db(db.delete_session_db, s_name, timeout=2.0))
+                            asyncio.create_task(_db(db.delete_session_db, s_name, timeout=5.0))
                             await _notify_error(
                                 context,
                                 chat_id,
@@ -1449,7 +1453,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                             )
                         continue
 
-                    custom_text = await _db(db.get_account_custom_text, s_name, timeout=1.5, default="")
+                    custom_text = await _db(db.get_account_custom_text, s_name, timeout=5.0, default="")
                     ad_text = ""
                     ad_entities = None
 
@@ -1512,7 +1516,7 @@ async def sender_loop(uid, context, chat_id, target_s_name=None):
                         continue
 
                     user_bl = blacklisted_groups.get(uid_int, set())
-                    acc_bl_raw = await _db(db.get_account_blacklist_db, s_name, timeout=1.5, default=[])
+                    acc_bl_raw = await _db(db.get_account_blacklist_db, s_name, timeout=5.0, default=[])
                     acc_bl_ids = set(acc_bl_raw or [])
                     acc_restricted = restricted_groups_by_account.get(s_name, {})
                     success_count, fail_count, skipped_count = 0, 0, 0
@@ -1628,7 +1632,7 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
     uid_int = int(uid)
     if not target_s_name:
         _explicitly_stopped_users.add(uid_int)
-        await _db(db.set_user, uid_int, is_running=0, timeout=2.0)
+        await _db(db.set_user, uid_int, is_running=0, timeout=5.0)
         try:
             user_sessions = db.get_user_sessions_db(uid_int) or []
             for row in user_sessions:
@@ -1642,7 +1646,7 @@ async def stop_sender(uid, chat_id, context, target_s_name=None):
         remaining_running = _get_running_single_accounts_for_user(uid_int)
         if not remaining_running and f"{uid_int}_auto_all_accounts" not in tasks:
             _explicitly_stopped_users.add(uid_int)
-            await _db(db.set_user, uid_int, is_running=0, timeout=2.0)
+            await _db(db.set_user, uid_int, is_running=0, timeout=5.0)
 
     for key in keys_to_stop:
         _cancel_task_nowait(key)
@@ -1670,7 +1674,7 @@ async def _restart_running_account_task_if_active(uid: int, s_name: str, chat_id
 
 
 async def _render_restricted_groups_menu(q, uid: int):
-    db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[]) or []
+    db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[]) or []
     rows = []
     lines = ["🚧 **YAZILAMAYAN / MUTELİ GRUPLAR LİSTESİ**\n"]
     total_found = 0
@@ -1709,7 +1713,7 @@ async def button(update, context):
     uid, action = q.from_user.id, q.data
     if q.message:
         _user_last_chat_id[int(uid)] = int(q.message.chat_id)
-    asyncio.create_task(_db(db.ensure_user, uid, q.from_user.username, timeout=2.0))
+    asyncio.create_task(_db(db.ensure_user, uid, q.from_user.username, timeout=5.0))
 
     if action == "ignore":
         return
@@ -1779,7 +1783,7 @@ async def button(update, context):
             reply_markup=sub_menu_keyboard(),
         )
     elif action == "release_key_menu":
-        exp_txt = await _db(_format_expiry_text, uid, timeout=1.5, default="🟢 Aktif")
+        exp_txt = await _db(_format_expiry_text, uid, timeout=5.0, default="🟢 Aktif")
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔓 Mevcut Hesaptan KEY Çıkışı Yap", callback_data="confirm_release_key")],
             [InlineKeyboardButton("⬅ Ana Menü", callback_data="home")],
@@ -1794,13 +1798,13 @@ async def button(update, context):
         )
     elif action == "confirm_release_key":
         await stop_sender(uid, q.message.chat_id, context, target_s_name=None)
-        ok, msg = await _db(_release_key_for_user, uid, timeout=3.0, default=(False, "İşlem zaman aşımına uğradı."))
+        ok, msg = await _db(_release_key_for_user, uid, timeout=6.0, default=(False, "İşlem zaman aşımına uğradı."))
         await q.edit_message_text(msg, parse_mode="Markdown", reply_markup=get_keyboard(uid))
     elif action == "add":
-        if not await _db(has_valid_access, uid, timeout=2.0, default=False):
+        if not await _db(has_valid_access, uid, timeout=5.0, default=False):
             await q.edit_message_text("❌ Aktif lisansınız yok.", reply_markup=sub_menu_keyboard())
             return
-        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=2.0, default=(True, 0, 1))
+        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
         if not can_add:
             await q.edit_message_text(
                 f"🚫 **Hesap Ekleme Limiti Doldu!**\n\n"
@@ -1820,13 +1824,13 @@ async def button(update, context):
             reply_markup=sub_menu_keyboard(),
         )
     elif action == "accounts":
-        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[])
+        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[])
         if not db_sessions:
             await q.edit_message_text("👤 Kayıtlı hesabınız yok.", reply_markup=get_keyboard(uid))
             return
         rows = []
         for s_name, phone, _ in db_sessions:
-            uname = await _db(db.get_account_username, s_name, timeout=1.5, default="")
+            uname = await _db(db.get_account_username, s_name, timeout=5.0, default="")
             display_str = f"@{uname} | {phone}" if uname else f"Kullanıcı Adı Yok | {phone}"
             rows.append([InlineKeyboardButton(f"📱 {display_str}", callback_data=f"manage_{s_name}")])
         rows.append([InlineKeyboardButton("⬅ Ana Menü", callback_data="home")])
@@ -1857,13 +1861,13 @@ async def button(update, context):
             reply_markup=kb,
         )
     elif action == "account_config_menu":
-        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[])
+        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[])
         if not db_sessions:
             await q.edit_message_text("❌ Yapılandırılacak hesabınız yok.", reply_markup=get_keyboard(uid))
             return
         rows = []
         for s_name, phone, _ in db_sessions:
-            uname = await _db(db.get_account_username, s_name, timeout=1.5, default="")
+            uname = await _db(db.get_account_username, s_name, timeout=5.0, default="")
             disp = f"@{uname}" if uname else phone
             rows.append([InlineKeyboardButton(f"⚙️ Ayarla: {disp}", callback_data=f"manage_{s_name}")])
         rows.append([InlineKeyboardButton("⬅ Ana Menü", callback_data="home")])
@@ -1898,7 +1902,7 @@ async def button(update, context):
             reply_markup=sub_menu_keyboard(),
         )
     elif action == "start_stop_menu":
-        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[])
+        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[])
         if not db_sessions:
             await q.edit_message_text("❌ Yönetilecek hesabınız yok.", reply_markup=get_keyboard(uid))
             return
@@ -1909,7 +1913,7 @@ async def button(update, context):
             ]
         ]
         for s_name, phone, _ in db_sessions:
-            uname = await _db(db.get_account_username, s_name, timeout=1.5, default="")
+            uname = await _db(db.get_account_username, s_name, timeout=5.0, default="")
             disp = f"@{uname}" if uname else phone
             rows.append([
                 InlineKeyboardButton(f"▶️ Başlat: {disp}", callback_data=f"start_one_{s_name}"),
@@ -1927,7 +1931,7 @@ async def button(update, context):
     elif action == "stop_all_acc":
         await stop_sender(uid, q.message.chat_id, context, target_s_name=None)
     elif action == "failed_reports":
-        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=2.0, default=[])
+        db_sessions = await _db(db.get_user_sessions_db, uid, timeout=5.0, default=[])
         report_lines = ["📊 **BAŞARISIZ GÖNDERİM RAPORLARI**\n"]
         for s_name, phone, _ in db_sessions or []:
             fails = failed_reports_cache.get(s_name, [])
@@ -1948,7 +1952,7 @@ async def button(update, context):
         restricted_groups_by_account.pop(s_name, None)
         _set_single_account_state(s_name, False)
         _cancel_task_nowait(f"{uid}_acc_{s_name}")
-        asyncio.create_task(_db(db.delete_session_db, s_name, timeout=2.0))
+        asyncio.create_task(_db(db.delete_session_db, s_name, timeout=5.0))
         asyncio.create_task(_safe_disconnect(clients.pop(s_name, None)))
         await q.edit_message_text("✅ Hesap silindi.", reply_markup=get_keyboard(uid))
     elif action == "blacklist":
@@ -1999,11 +2003,11 @@ async def button(update, context):
             reply_markup=admin_keyboard(),
         )
     elif action == "admin_remaining_times" and is_admin(uid):
-        report_txt = await _db(_build_licensed_users_report, timeout=3.0, default="Rapor alınamadı.")
+        report_txt = await _db(_build_licensed_users_report, timeout=6.0, default="Rapor alınamadı.")
         await q.edit_message_text(report_txt[:3900], parse_mode="Markdown", reply_markup=admin_keyboard())
     elif action.startswith("view_key_") and is_admin(uid):
         target_code = action.replace("view_key_", "", 1)
-        all_rows = await _db(_get_all_licenses_merged, timeout=2.0, default=[])
+        all_rows = await _db(_get_all_licenses_merged, timeout=5.0, default=[])
         matched = next((r for r in all_rows if str(r.get("code")) == target_code), None)
         if matched:
             detail_txt = (
@@ -2025,7 +2029,7 @@ async def button(update, context):
         await admin_panel_refresh(q)
     elif action.startswith("rev_key_") and is_admin(uid):
         k_code = action.replace("rev_key_", "")
-        asyncio.create_task(_db(db.revoke_license, k_code, timeout=2.0))
+        asyncio.create_task(_db(db.revoke_license, k_code, timeout=5.0))
         _key_metadata_cache.pop(k_code, None)
         _key_metadata_cache.pop(k_code.upper(), None)
         try:
@@ -2038,7 +2042,7 @@ async def button(update, context):
         await q.edit_message_text("📢 Tüm kullanıcılara duyuru mesajını yazın:", reply_markup=admin_keyboard())
     elif action.startswith("approve_pay_") and is_admin(uid):
         target_uid = int(action.replace("approve_pay_", ""))
-        asyncio.create_task(_db(db.add_license_time_db, target_uid, 30, timeout=2.0))
+        asyncio.create_task(_db(db.add_license_time_db, target_uid, 30, timeout=5.0))
         await q.edit_message_text("✅ Ödeme onaylandı.")
         try:
             await context.bot.send_message(chat_id=target_uid, text="🎉 Ödemeniz onaylandı!")
@@ -2054,7 +2058,7 @@ async def button(update, context):
 
 
 async def admin_panel_refresh(q):
-    rows = await _db(_get_all_licenses_merged, timeout=2.0, default=[])
+    rows = await _db(_get_all_licenses_merged, timeout=5.0, default=[])
     kb_list = []
     lines = ["📋 **KEY LİSTESİ VE SAHİPLERİ (KOPYALANABİLİR)**\n"]
     for r in rows or []:
@@ -2114,13 +2118,13 @@ async def text_handler(update, context):
     if flow.startswith("acc_text_input_"):
         s_name = flow.replace("acc_text_input_", "")
         if text.lower() == "sil":
-            await _db(db.set_account_custom_text, s_name, "", timeout=2.0)
+            await _db(db.set_account_custom_text, s_name, "", timeout=5.0)
             await update.effective_message.reply_text(
                 "✅ Özel metin kaldırıldı (Kayıtlı Mesajlara dönüldü).",
                 reply_markup=get_keyboard(uid),
             )
         else:
-            await _db(db.set_account_custom_text, s_name, raw_input, timeout=2.0)
+            await _db(db.set_account_custom_text, s_name, raw_input, timeout=5.0)
             await update.effective_message.reply_text(
                 "✅ Özel reklam metni kaydedildi! (`**kalın**` biçimleri korunur)",
                 parse_mode="Markdown",
@@ -2136,7 +2140,7 @@ async def text_handler(update, context):
             if val < 0:
                 await update.effective_message.reply_text("Lütfen 0 veya daha büyük bir sayı girin.")
                 return
-            await _db(db.set_account_delay, s_name, val, timeout=2.0)
+            await _db(db.set_account_delay, s_name, val, timeout=5.0)
             context.user_data["flow"] = f"acc_times_loop_{s_name}"
             await update.effective_message.reply_text(
                 f"✅ Grup arası bekleme süresi `{val}` saniye kaydedildi.\n\n"
@@ -2155,7 +2159,7 @@ async def text_handler(update, context):
             if val < 0:
                 await update.effective_message.reply_text("Lütfen 0 veya daha büyük bir sayı girin.")
                 return
-            await _db(db.set_account_loop, s_name, val, timeout=2.0)
+            await _db(db.set_account_loop, s_name, val, timeout=5.0)
             saved_delay = await _get_effective_delay(uid, s_name)
             context.user_data.clear()
             await _restart_running_account_task_if_active(uid, s_name, update.effective_message.chat_id, context)
@@ -2184,7 +2188,7 @@ async def text_handler(update, context):
                 await update.effective_message.reply_text("❌ Gün sayısı ve hesap limiti 1 veya daha büyük olmalıdır.")
                 return
             code = "FKD-" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
-            await _db(_safe_create_license, code, days, note, account_limit, timeout=2.0)
+            await _db(_safe_create_license, code, days, note, account_limit, timeout=5.0)
             context.user_data.clear()
             await update.effective_message.reply_text(
                 f"✅ **KEY Üretildi (Kopyalamak için dokun):**\n`{code}`\n\n"
@@ -2200,7 +2204,7 @@ async def text_handler(update, context):
 
     if flow == "admin_manage_account_limit" and is_admin(uid):
         try:
-            etiket, new_lim = await _db(_update_key_and_user_account_limit, text, timeout=2.0)
+            etiket, new_lim = await _db(_update_key_and_user_account_limit, text, timeout=5.0)
             context.user_data.clear()
             await update.effective_message.reply_text(
                 f"✅ **KEY Hesap Limiti Güncellendi!**\n\n"
@@ -2215,9 +2219,9 @@ async def text_handler(update, context):
 
     if flow == "admin_extend_user_days" and is_admin(uid):
         try:
-            etiket, target_uid, days_arg, _ = await _db(_resolve_target_from_key_or_input, text, timeout=2.0)
+            etiket, target_uid, days_arg, _ = await _db(_resolve_target_from_key_or_input, text, timeout=5.0)
             if target_uid is not None:
-                new_expiry_txt = await _db(_update_user_license_days, target_uid, days_arg, timeout=2.0, default="🟢 Güncellendi")
+                new_expiry_txt = await _db(_update_user_license_days, target_uid, days_arg, timeout=5.0, default="🟢 Güncellendi")
                 try:
                     await context.bot.send_message(
                         chat_id=target_uid,
@@ -2243,7 +2247,7 @@ async def text_handler(update, context):
         return
 
     if flow == "admin_broadcast_msg" and is_admin(uid):
-        users = await _db(db.get_all_users, timeout=2.0, default=[])
+        users = await _db(db.get_all_users, timeout=5.0, default=[])
         for u_id in users or []:
             try:
                 await context.bot.send_message(chat_id=u_id, text=f"📢 **DUYURU**\n\n{text}", parse_mode="Markdown")
@@ -2254,12 +2258,12 @@ async def text_handler(update, context):
         return
 
     if flow == "awaiting_phone":
-        if not await _db(has_valid_access, uid, timeout=2.0, default=False):
+        if not await _db(has_valid_access, uid, timeout=5.0, default=False):
             await _cleanup_pending_login(uid)
             context.user_data.clear()
             await update.effective_message.reply_text("❌ Aktif lisansınız yok.", reply_markup=get_keyboard(uid))
             return
-        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=2.0, default=(True, 0, 1))
+        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
         if not can_add:
             await _cleanup_pending_login(uid)
             context.user_data.clear()
@@ -2376,11 +2380,11 @@ async def text_handler(update, context):
         return
 
     if flow == "awaiting_string_session":
-        if not await _db(has_valid_access, uid, timeout=2.0, default=False):
+        if not await _db(has_valid_access, uid, timeout=5.0, default=False):
             context.user_data.clear()
             await update.effective_message.reply_text("❌ Aktif lisansınız yok.", reply_markup=get_keyboard(uid))
             return
-        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=2.0, default=(True, 0, 1))
+        can_add, cur_cnt, limit_cnt = await _db(_can_user_add_more_accounts, uid, timeout=5.0, default=(True, 0, 1))
         if not can_add:
             context.user_data.clear()
             await update.effective_message.reply_text(
@@ -2410,7 +2414,7 @@ async def text_handler(update, context):
     elif flow.startswith("acc_blacklist_add_"):
         s_name = flow.replace("acc_blacklist_add_", "")
         target = text.replace("https://t.me/", "").replace("t.me/", "").strip().lstrip("@").lower()
-        await _db(db.add_account_blacklist_db, s_name, target, timeout=2.0)
+        await _db(db.add_account_blacklist_db, s_name, target, timeout=5.0)
         context.user_data.clear()
         await update.effective_message.reply_text(f"✅ Engellendi: {target}", reply_markup=get_keyboard(uid))
 
@@ -2423,10 +2427,34 @@ async def text_handler(update, context):
         await update.effective_message.reply_text(f"✅ Engellendi: {target}", reply_markup=get_keyboard(uid))
 
     elif flow == "redeem":
-        _, msg = await _db(db.use_license, uid, text, timeout=2.0, default=(False, "Lisans işlemi zaman aşımına uğradı."))
-        await _db(_sync_user_limit_and_transferred_time_on_redeem, uid, text, timeout=2.0)
+        clean_key = text.strip()
+        if not clean_key:
+            await update.effective_message.reply_text(
+                "❌ Lütfen geçerli bir KEY kodu girin.",
+                reply_markup=sub_menu_keyboard(),
+            )
+            return
+
+        res = await _db(db.use_license, uid, clean_key, timeout=8.0, default=None)
+        if res is None:
+            await update.effective_message.reply_text(
+                "⚠️ Veritabanı yanıt vermede gecikti (8 sn). Lütfen kodu tekrar deneyin veya yöneticiye bildirin.",
+                reply_markup=get_keyboard(uid),
+            )
+            return
+
+        ok, msg = (
+            res
+            if isinstance(res, (tuple, list)) and len(res) >= 2
+            else (False, str(res or "Lisans işlemi tamamlanamadı."))
+        )
+        if ok:
+            await _db(_sync_user_limit_and_transferred_time_on_redeem, uid, clean_key, timeout=5.0)
         context.user_data.clear()
-        await update.effective_message.reply_text(msg, reply_markup=get_keyboard(uid))
+        await update.effective_message.reply_text(
+            msg or ("✅ KEY aktif edildi." if ok else "❌ KEY geçersiz."),
+            reply_markup=get_keyboard(uid),
+        )
 
 
 def main():
