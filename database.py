@@ -1,11 +1,9 @@
 import os
-import re
 import datetime
 import psycopg2
 import psycopg2.pool
 import psycopg2.extras
 
-# Global bağlantı havuzu (Her seferinde yeniden bağlanma gecikmesini ve havuz şişmesini önler)
 _db_pool = None
 
 
@@ -14,9 +12,14 @@ def get_connection_pool():
     if _db_pool is None:
         raw_url = os.environ.get("DB_URL") or os.environ.get("DATABASE_URL") or ""
         clean_url = raw_url.strip().strip('"').strip("'").strip()
-        # Min 1, Max 10 bağlantılık hızlı havuz ve UTF-8 karakter kodlaması garantisi
-        _db_pool = psycopg2.pool.SimpleConnectionPool(
-            1, 10, clean_url, options="-c client_encoding=UTF8"
+        if not clean_url:
+            raise RuntimeError("DB_URL veya DATABASE_URL ortam değişkeni tanımlı değil.")
+        _db_pool = psycopg2.pool.ThreadedConnectionPool(
+            1,
+            15,
+            clean_url,
+            connect_timeout=5,
+            options="-c client_encoding=UTF8",
         )
     return _db_pool
 
@@ -27,11 +30,16 @@ def get_db():
 
 
 def release_db(conn):
+    if conn is None:
+        return
     try:
         pool = get_connection_pool()
         pool.putconn(conn)
     except Exception:
-        pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def init_db():
@@ -64,12 +72,12 @@ def init_db():
                     )"""
         )
 
-        # Mevcut veritabanlarında eksik olabilecek kolonlar için güvenli migration (ALTER TABLE)
         try:
             c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_running INTEGER DEFAULT 0;")
             c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS custom_entities TEXT DEFAULT '';")
             c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS delay_seconds INTEGER DEFAULT 15;")
             c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS loop_seconds INTEGER DEFAULT 240;")
+            conn.commit()
         except Exception:
             conn.rollback()
 
@@ -90,6 +98,7 @@ def init_db():
                         expires_at TIMESTAMP
                     )"""
         )
+
         c.execute(
             """CREATE TABLE IF NOT EXISTS account_blacklist (
                         session_name TEXT,
@@ -99,6 +108,12 @@ def init_db():
         )
         conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -112,6 +127,12 @@ def ensure_user(uid, username):
             c.execute("INSERT INTO users (uid, username) VALUES (%s, %s)", (uid, username))
             conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -136,6 +157,12 @@ def set_user(uid, **kwargs):
             c.execute(f"UPDATE users SET {key} = %s WHERE uid = %s", (val, uid))
         conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -155,6 +182,12 @@ def save_session_db(uid, session_name, phone, session_string, username=""):
         )
         conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -193,6 +226,12 @@ def delete_session_db(session_name):
         c.execute("DELETE FROM account_blacklist WHERE session_name = %s", (session_name,))
         conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -204,6 +243,12 @@ def set_account_custom_text(session_name, text):
         c.execute("UPDATE sessions SET custom_text = %s WHERE session_name = %s", (text, session_name))
         conn.commit()
         c.close()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         release_db(conn)
 
@@ -230,259 +275,14 @@ def set_account_custom_entities(session_name, entities):
         )
         conn.commit()
         c.close()
-    finally:
-        release_db(conn)
-
-
-def get_account_custom_entities(session_name):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT custom_entities FROM sessions WHERE session_name = %s", (session_name,))
-        row = c.fetchone()
-        c.close()
-        return row["custom_entities"] if row and row["custom_entities"] else None
-    finally:
-        release_db(conn)
-
-
-def set_account_delay(session_name, delay):
-    clean_delay = max(0, int(delay))
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            "UPDATE sessions SET delay_seconds = %s WHERE session_name = %s",
-            (clean_delay, session_name),
-        )
-        conn.commit()
-        c.close()
-    finally:
-        release_db(conn)
-
-
-def get_account_delay(session_name):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT delay_seconds FROM sessions WHERE session_name = %s", (session_name,))
-        row = c.fetchone()
-        c.close()
-        if row and row["delay_seconds"] is not None:
-            return max(0, int(row["delay_seconds"]))
-        return None
-    finally:
-        release_db(conn)
-
-
-def set_account_loop(session_name, loop_seconds):
-    clean_loop = max(0, int(loop_seconds))
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            "UPDATE sessions SET loop_seconds = %s WHERE session_name = %s",
-            (clean_loop, session_name),
-        )
-        conn.commit()
-        c.close()
-    finally:
-        release_db(conn)
-
-
-def get_account_loop(session_name):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT loop_seconds FROM sessions WHERE session_name = %s", (session_name,))
-        row = c.fetchone()
-        c.close()
-        if row and row["loop_seconds"] is not None:
-            return max(0, int(row["loop_seconds"]))
-        return None
-    finally:
-        release_db(conn)
-
-
-def add_account_blacklist_db(session_name, group_id):
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            """
-            INSERT INTO account_blacklist (session_name, group_id) VALUES (%s, %s)
-            ON CONFLICT (session_name, group_id) DO NOTHING
-        """,
-            (session_name, group_id),
-        )
-        conn.commit()
-        c.close()
-    finally:
-        release_db(conn)
-
-
-def get_account_blacklist_db(session_name):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT group_id FROM account_blacklist WHERE session_name = %s", (session_name,))
-        rows = c.fetchall()
-        c.close()
-        return [r["group_id"] for r in rows]
-    finally:
-        release_db(conn)
-
-
-def create_license(code, days, note="İsimsiz"):
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            """
-            INSERT INTO licenses (code, duration_days, status, note) 
-            VALUES (%s, %s, 'active', %s)
-            ON CONFLICT (code) DO UPDATE SET duration_days = EXCLUDED.duration_days, status = 'active', note = EXCLUDED.note
-        """,
-            (code, days, note),
-        )
-        conn.commit()
-        c.close()
-    finally:
-        release_db(conn)
-
-
-def list_licenses():
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute(
-            "SELECT code, duration_days, is_used, used_by, status, note FROM licenses WHERE status != 'revoked'"
-        )
-        rows = c.fetchall()
-        c.close()
-        return [dict(r) for r in rows]
-    finally:
-        release_db(conn)
-
-
-def revoke_license(code):
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute("UPDATE licenses SET status = 'revoked' WHERE code = %s", (code,))
-        conn.commit()
-        c.close()
-    finally:
-        release_db(conn)
-
-
-def add_license_time_db(uid, days):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT expires_at FROM user_licenses WHERE uid = %s", (uid,))
-        row = c.fetchone()
-        now = datetime.datetime.now()
-        if row and row["expires_at"]:
-            try:
-                current_exp = row["expires_at"]
-                if current_exp > now:
-                    new_exp = current_exp + datetime.timedelta(days=days)
-                else:
-                    new_exp = now + datetime.timedelta(days=days)
-            except Exception:
-                new_exp = now + datetime.timedelta(days=days)
-        else:
-            new_exp = now + datetime.timedelta(days=days)
-
-        c.execute(
-            """
-            INSERT INTO user_licenses (uid, expires_at) VALUES (%s, %s)
-            ON CONFLICT (uid) DO UPDATE SET expires_at = EXCLUDED.expires_at
-        """,
-            (uid, new_exp),
-        )
-        conn.commit()
-        c.close()
-        return new_exp
-    finally:
-        release_db(conn)
-
-
-def use_license(uid, code):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT duration_days, is_used, status FROM licenses WHERE code = %s", (code,))
-        row = c.fetchone()
-        if not row:
-            c.close()
-            return False, "❌ Böyle bir KEY bulunamadı!"
-        if row["is_used"] or row["status"] == "revoked":
-            c.close()
-            return False, "⚠️ Bu KEY daha önce kullanılmış veya iptal edilmiş!"
-
-        days = row["duration_days"]
-        c.execute("UPDATE licenses SET is_used = 1, used_by = %s WHERE code = %s", (uid, code))
-        conn.commit()
-        c.close()
-
-        add_license_time_db(uid, days)
-        return True, f"✅ KEY başarıyla aktif edildi! Hesabınıza {days} gün eklendi."
-    finally:
-        release_db(conn)
-
-
-def license_valid(uid, admin_id):
-    if int(uid) == int(admin_id):
-        return True
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT expires_at FROM user_licenses WHERE uid = %s", (uid,))
-        row = c.fetchone()
-        c.close()
-        if not row or not row["expires_at"]:
-            return False
+    except Exception:
         try:
-            return datetime.datetime.now() < row["expires_at"]
+            conn.rollback()
         except Exception:
-            return False
+            pass
+        raise
     finally:
         release_db(conn)
 
 
-def get_user_expiry(uid):
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT expires_at FROM user_licenses WHERE uid = %s", (uid,))
-        row = c.fetchone()
-        c.close()
-        return str(row["expires_at"]) if row and row["expires_at"] else None
-    finally:
-        release_db(conn)
-
-
-def get_all_users():
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT uid FROM users")
-        rows = c.fetchall()
-        c.close()
-        return [r["uid"] for r in rows]
-    finally:
-        release_db(conn)
-
-
-def get_all_running_users():
-    conn = get_db()
-    try:
-        c = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        c.execute("SELECT uid FROM users WHERE is_running = 1")
-        rows = c.fetchall()
-        c.close()
-        return [r["uid"] for r in rows]
-    finally:
-        release_db(conn)
+def
