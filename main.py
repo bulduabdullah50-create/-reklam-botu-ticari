@@ -442,7 +442,7 @@ def _update_key_and_user_account_limit(raw_input: str) -> tuple[str, int]:
             if key_code in _key_metadata_cache:
                 _key_metadata_cache[key_code]["account_limit"] = new_lim
             used_by = r.get("used_by")
-            if used_by is not None and str(used_by).isdigit():
+            if used_by is not None and str(used_by).isdigit() and int(used_by) > 0:
                 u_id = int(used_by)
                 _user_active_keys[u_id] = key_code
                 _set_user_limit_value(u_id, new_lim)
@@ -611,7 +611,7 @@ def _resolve_target_from_key_or_input(raw_text: str) -> tuple[str, int | None, s
     for r in all_rows:
         if str(r.get("code") or "").strip().upper() == key_code:
             used_by = r.get("used_by")
-            if used_by is not None and str(used_by).isdigit():
+            if used_by is not None and str(used_by).isdigit() and int(used_by) > 0:
                 u_id = int(used_by)
                 _user_active_keys[u_id] = key_code
                 return f"KEY `{key_code}` (Kullanıcı `{u_id}`)", u_id, days_arg, key_code
@@ -790,13 +790,36 @@ def _sync_user_limit_and_transferred_time_on_redeem(uid: int, code_text: str):
         _apply_seconds_to_user_license(uid_int, float(transferred["remaining_sec"]))
 
 
+def _get_all_user_licenses_from_db() -> list[dict]:
+    conn = db.get_db()
+    try:
+        c = conn.cursor(cursor_factory=db.psycopg2.extras.DictCursor)
+        c.execute(
+            """
+            SELECT ul.uid, ul.expires_at, u.username,
+                   (SELECT COUNT(*) FROM sessions s WHERE s.uid = ul.uid) AS session_count
+            FROM user_licenses ul
+            LEFT JOIN users u ON u.uid = ul.uid
+            ORDER BY ul.expires_at DESC
+            """
+        )
+        rows = c.fetchall()
+        c.close()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        log.error(f"_get_all_user_licenses_from_db error: {e}")
+        return []
+    finally:
+        db.release_db(conn)
+
+
 async def _build_licensed_users_report() -> str:
-    lines = ["📊 **TÜM KEY'LER, İSİMLER VE KALAN SÜRELER**\n"]
+    lines = ["📊 **TÜM KEY'LER, KULLANICILAR VE KALAN SÜRELER**\n"]
     all_keys = _get_all_licenses_merged()
 
     if all_keys:
-        lines.append("🔑 **Oluşturulan / Verilen Tüm KEY'ler:**")
-        for r in all_keys[:25]:
+        lines.append("🔑 **Kayıtlı KEY'ler:**")
+        for r in all_keys[:20]:
             k_code = str(r.get("code") or "-")
             note_txt = str(r.get("note") or "İsimsiz")
             dur_days = r.get("duration_days", 0)
@@ -804,71 +827,61 @@ async def _build_licensed_users_report() -> str:
             used_by = r.get("used_by")
             is_used = bool(r.get("is_used"))
 
-            if used_by is not None and str(used_by).isdigit():
+            if used_by is not None and str(used_by).isdigit() and int(used_by) > 0:
                 u_int = int(used_by)
                 exp_txt = _format_expiry_text(u_int)
                 try:
                     sess_cnt = len(db.get_user_sessions_db(u_int) or [])
                 except Exception:
                     sess_cnt = 0
-                durum_satiri = f"Kullanıcı `{u_int}` | {exp_txt} | Eklenen Hesap: `{sess_cnt}/{lim_cnt}`"
+                durum_satiri = f"Kullanıcı `{u_int}` | {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}`"
             elif k_code.upper() in _released_keys_remaining_sec:
                 tr = _released_keys_remaining_sec[k_code.upper()]
                 rem_d = int(float(tr.get("remaining_sec", 0)) // 86400)
                 rem_h = int((float(tr.get("remaining_sec", 0)) % 86400) // 3600)
-                durum_satiri = f"Devre Hazır ({rem_d} Gün, {rem_h} Saat Kaldı) | Hesap Limiti: `{lim_cnt}`"
+                durum_satiri = f"Devre Hazır (`{rem_d}g {rem_h}s`) | Limit: `{lim_cnt}`"
             elif is_used:
-                durum_satiri = f"Kullanıldı ({dur_days} Günlük) | Hesap Limiti: `{lim_cnt}`"
+                durum_satiri = f"Kullanıldı (`{dur_days}g`) | Limit: `{lim_cnt}`"
             else:
-                durum_satiri = f"Henüz Kullanılmadı ({dur_days} Günlük) | Hesap Limiti: `{lim_cnt}`"
+                durum_satiri = f"Kullanılmadı (`{dur_days}g`) | Limit: `{lim_cnt}`"
 
             lines.append(
-                f"• İsim/Not: **{note_txt}** | Süre: **{dur_days} Gün** | Hesap Limiti: **{lim_cnt} Hesap**\n"
-                f"  KEY: `{k_code}` | Durum: {durum_satiri}"
+                f"• **{note_txt}** (`{dur_days}g`, Limit: `{lim_cnt}`) — `{k_code}`\n"
+                f"  ↳ {durum_satiri}"
             )
     else:
         lines.append("Henüz kayıtlı KEY bulunmuyor.")
 
-    lines.append("\n👤 **Aktif / Süreli Kullanıcılar:**")
-    users = []
-    for fn_name in ("get_all_users", "list_users"):
-        fn = getattr(db, fn_name, None)
-        if callable(fn):
-            try:
-                raw_u = fn() or []
-                for item in raw_u:
-                    if isinstance(item, (tuple, list)) and item:
-                        users.append({"user_id": item[0]})
-                    elif isinstance(item, dict) and (item.get("user_id") or item.get("id")):
-                        users.append({"user_id": item.get("user_id") or item.get("id")})
-                    elif isinstance(item, (int, str)) and str(item).isdigit():
-                        users.append({"user_id": int(item)})
-                break
-            except Exception:
-                pass
-
+    lines.append("\n👤 **Veritabanındaki Süreli Kullanıcılar:**")
+    db_user_lics = _get_all_user_licenses_from_db()
     user_lines = []
-    for u in users:
-        u_int = int(u["user_id"])
+    now = datetime.datetime.now()
+
+    for row in db_user_lics[:25]:
+        u_int = int(row["uid"])
         if is_admin(u_int):
             continue
-        exp_dt = _parse_expiry_dt(db.get_user_expiry(u_int))
-        if exp_dt:
-            exp_txt = _format_expiry_text(u_int)
-            k_code = _user_active_keys.get(u_int, "-")
-            lim_cnt = _get_user_account_limit(u_int)
-            try:
-                sess_cnt = len(db.get_user_sessions_db(u_int) or [])
-            except Exception:
-                sess_cnt = 0
-            user_lines.append(
-                f"• ID: `{u_int}` | {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}` | KEY: `{k_code}`"
-            )
+        exp_dt = _parse_expiry_dt(row.get("expires_at"))
+        if not exp_dt:
+            continue
+        diff = exp_dt - now
+        if diff.total_seconds() > 0:
+            exp_txt = f"🟢 Aktif ({diff.days} Gün, {diff.seconds // 3600} Saat)"
+        else:
+            exp_txt = "🔴 Süresi Dolmuş"
+
+        lim_cnt = _get_user_account_limit(u_int)
+        sess_cnt = int(row.get("session_count") or 0)
+        k_code = _user_active_keys.get(u_int, "-")
+        uname = f"@{row['username']}" if row.get("username") else "Yok"
+        user_lines.append(
+            f"• ID: `{u_int}` ({uname}) | {exp_txt} | Hesap: `{sess_cnt}/{lim_cnt}` | KEY: `{k_code}`"
+        )
 
     if user_lines:
-        lines.extend(user_lines[:20])
+        lines.extend(user_lines)
     else:
-        lines.append("Aktif süreli kullanıcı bulunmuyor.")
+        lines.append("Kayıtlı süreli kullanıcı bulunmuyor.")
 
     return "\n".join(lines)
 
@@ -1978,7 +1991,7 @@ async def button(update, context):
             "Örnek: `Ahmet,30,1` veya `Mehmet,7,2`\n"
             "_(Hesap limiti yazılmazsa varsayılan `1` hesap sınırı tanımlanır.)_",
             parse_mode="Markdown",
-            reply_markup=admin_keyboard(),
+            reply_markup=sub_menu_keyboard(),
         )
     elif action == "extend_user_time" and is_admin(uid):
         context.user_data["flow"] = "admin_extend_user_days"
@@ -1989,18 +2002,21 @@ async def button(update, context):
             "• Gün eklemek için: `FKD-XXXXXXXXXX,15`\n"
             "• Süreyi doğrudan eşitlemek için: `FKD-XXXXXXXXXX,=20`",
             parse_mode="Markdown",
-            reply_markup=admin_keyboard(),
+            reply_markup=sub_menu_keyboard(),
         )
     elif action == "manage_key_limit" and is_admin(uid):
         context.user_data["flow"] = "admin_manage_account_limit"
         await q.edit_message_text(
-            "🔢 **KEY Hesap Limitini Artır / Düşür / Eşitle**\n\n"
-            "KEY kodunu yazıp hesap hakkını sonradan kolayca yönetebilirsin:\n"
-            "• `+1` hesap eklemek için: `FKD-XXXXXXXXXX,+1` veya `FKD-XXXXXXXXXX,1`\n"
-            "• `-1` hesap düşürmek için: `FKD-XXXXXXXXXX,-1`\n"
-            "• Doğrudan sayıya eşitlemek için: `FKD-XXXXXXXXXX,=3`",
+            "➕ **KEY'E EK HESAP EKLE / LİMİT YÖNET**\n\n"
+            "Ek hesap eklemek istediğin KEY kodunu yaz:\n"
+            "• Sadece KEY yazarsan otomatik **`+1` ek hesap** eklenir:\n"
+            "  `FKD-XXXXXXXXXX`\n"
+            "• Belirli adet eklemek/çıkarmak için:\n"
+            "  `FKD-XXXXXXXXXX,+2` veya `FKD-XXXXXXXXXX,-1`\n"
+            "• Toplam hesap limitini doğrudan eşitlemek için:\n"
+            "  `FKD-XXXXXXXXXX,=3`",
             parse_mode="Markdown",
-            reply_markup=admin_keyboard(),
+            reply_markup=sub_menu_keyboard(),
         )
     elif action == "admin_remaining_times" and is_admin(uid):
         report_txt = await _db(_build_licensed_users_report, timeout=6.0, default="Rapor alınamadı.")
@@ -2039,7 +2055,7 @@ async def button(update, context):
         await admin_panel_refresh(q)
     elif action == "admin_broadcast" and is_admin(uid):
         context.user_data["flow"] = "admin_broadcast_msg"
-        await q.edit_message_text("📢 Tüm kullanıcılara duyuru mesajını yazın:", reply_markup=admin_keyboard())
+        await q.edit_message_text("📢 Tüm kullanıcılara duyuru mesajını yazın:", reply_markup=sub_menu_keyboard())
     elif action.startswith("approve_pay_") and is_admin(uid):
         target_uid = int(action.replace("approve_pay_", ""))
         asyncio.create_task(_db(db.add_license_time_db, target_uid, 30, timeout=5.0))
@@ -2209,12 +2225,16 @@ async def text_handler(update, context):
             await update.effective_message.reply_text(
                 f"✅ **KEY Hesap Limiti Güncellendi!**\n\n"
                 f"• Hedef: {etiket}\n"
-                f"• Yeni Eklenebilecek Hesap Limiti: **{new_lim} Hesap**",
+                f"• Yeni Hesap Limiti: **{new_lim} Hesap**",
                 parse_mode="Markdown",
                 reply_markup=admin_keyboard(),
             )
         except ValueError as ve:
-            await update.effective_message.reply_text(f"❌ {ve}", parse_mode="Markdown")
+            await update.effective_message.reply_text(
+                f"❌ {ve}",
+                parse_mode="Markdown",
+                reply_markup=sub_menu_keyboard(),
+            )
         return
 
     if flow == "admin_extend_user_days" and is_admin(uid):
