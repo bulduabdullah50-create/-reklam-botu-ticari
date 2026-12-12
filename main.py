@@ -2004,8 +2004,36 @@ async def button(update, context):
             parse_mode="Markdown",
             reply_markup=sub_menu_keyboard(),
         )
+    elif action.startswith("quick_time_") and is_admin(uid):
+        target_code = action.replace("quick_time_", "", 1)
+        context.user_data["flow"] = "admin_extend_user_days"
+        context.user_data["selected_key_code"] = target_code
+        await q.edit_message_text(
+            f"⏳ **KEY Süre Güncelle / Ekle**\n"
+            f"• Seçili KEY: `{target_code}`\n\n"
+            f"Eklemek veya eşitlemek istediğin günü yaz:\n"
+            f"• Örnek `+15` veya `15` → `{target_code}` KEY'ine 15 gün ekler\n"
+            f"• Örnek `=30` → `{target_code}` KEY süresini 30 gün yapar",
+            parse_mode="Markdown",
+            reply_markup=sub_menu_keyboard(),
+        )
+    elif action.startswith("quick_acc_") and is_admin(uid):
+        target_code = action.replace("quick_acc_", "", 1)
+        context.user_data["flow"] = "admin_manage_account_limit"
+        context.user_data["selected_key_code"] = target_code
+        await q.edit_message_text(
+            f"➕ **KEY'e Ek Hesap Ekle / Limit Düzenle**\n"
+            f"• Seçili KEY: `{target_code}`\n\n"
+            f"Eklemek veya eşitlemek istediğin hesap adedini yaz:\n"
+            f"• Örnek `+1` veya `1` → `{target_code}` KEY'ine +1 ek hesap ekler\n"
+            f"• Örnek `+2` → +2 ek hesap ekler\n"
+            f"• Örnek `=3` → Toplam hesap limitini 3 yapar",
+            parse_mode="Markdown",
+            reply_markup=sub_menu_keyboard(),
+        )
     elif action == "manage_key_limit" and is_admin(uid):
         context.user_data["flow"] = "admin_manage_account_limit"
+        context.user_data.pop("selected_key_code", None)
         await q.edit_message_text(
             "➕ **KEY'E EK HESAP EKLE / LİMİT YÖNET**\n\n"
             "Ek hesap eklemek istediğin KEY kodunu yaz:\n"
@@ -2037,6 +2065,10 @@ async def button(update, context):
         else:
             detail_txt = f"🔑 **KEY KODU:** `{target_code}`"
         kb_det = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("⏳ Süre Ekle / Düzenle", callback_data=f"quick_time_{target_code}"),
+                InlineKeyboardButton("➕ Ek Hesap Ekle", callback_data=f"quick_acc_{target_code}"),
+            ],
             [InlineKeyboardButton("🗑 Bu KEY'i İptal Et", callback_data=f"rev_key_{target_code}")],
             [InlineKeyboardButton("⬅ KEY Listesine Dön", callback_data="key_list")],
         ])
@@ -2220,7 +2252,9 @@ async def text_handler(update, context):
 
     if flow == "admin_manage_account_limit" and is_admin(uid):
         try:
-            etiket, new_lim = await _db(_update_key_and_user_account_limit, text, timeout=5.0)
+            sel_code = context.user_data.get("selected_key_code")
+            payload_str = f"{sel_code},{text}" if sel_code else text
+            etiket, new_lim = await _db(_update_key_and_user_account_limit, payload_str, timeout=5.0)
             context.user_data.clear()
             await update.effective_message.reply_text(
                 f"✅ **KEY Hesap Limiti Güncellendi!**\n\n"
@@ -2239,7 +2273,9 @@ async def text_handler(update, context):
 
     if flow == "admin_extend_user_days" and is_admin(uid):
         try:
-            etiket, target_uid, days_arg, _ = await _db(_resolve_target_from_key_or_input, text, timeout=5.0)
+            sel_code = context.user_data.get("selected_key_code")
+            payload_str = f"{sel_code},{text}" if sel_code else text
+            etiket, target_uid, days_arg, _ = await _db(_resolve_target_from_key_or_input, payload_str, timeout=5.0)
             if target_uid is not None:
                 new_expiry_txt = await _db(_update_user_license_days, target_uid, days_arg, timeout=5.0, default="🟢 Güncellendi")
                 try:
